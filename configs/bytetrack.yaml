@@ -1,0 +1,10 @@
+# Tuned ByteTrack configuration for fixed-camera traffic tracking.
+# Loaded locally by tracking.py so no runtime downloads occur.
+
+tracker_type: bytetrack
+track_high_thresh: 0.30
+track_low_thresh: 0.10
+new_track_thresh: 0.32
+track_buffer: 45
+match_thresh: 0.82
+fuse_score: True
