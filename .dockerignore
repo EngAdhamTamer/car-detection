@@ -1,0 +1,11 @@
+.git/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+data/uploads/
+data/exports/
+demo/
+tests/
+.DS_Store

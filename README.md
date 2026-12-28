@@ -1,3 +1,13 @@
+---
+title: RoadVision Traffic Analytics
+emoji: 🚗
+colorFrom: blue
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # RoadVision — Vehicle Detection, Tracking & Counting
 
 A production-quality, offline-first fixed-camera traffic analytics web application built with **YOLOv8 (`ultralytics`)**, **ByteTrack**, **OpenCV**, **FastAPI**, and a plain **HTML/CSS/JS** interactive frontend (no build step, no external CDN calls at runtime).
