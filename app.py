@@ -50,10 +50,11 @@ DEFAULT_CACHE_PATH = DATA_DIR / "tracks_cache.json"
 
 # Default geometry matched to the real road markings of data/sample_traffic.mp4 (1280x720):
 # - Counting line spans both carriageways (left: receding B->A, right: approaching A->B).
-# - Calibration quad tracks the two approaching UK dual-carriageway lanes (7.3m wide x 120m long
-#   estimated from ~17 UK dashed lane-line cycles), with corridor_only=True so separated
-#   opposite-carriageway vehicles behind the central barrier do not trigger false wrong-way alerts.
-# - Speed thresholds (70 / 100 km/h) reflect realistic dual-carriageway / roadworks limits.
+# - Calibration quad tracks the two approaching UK dual-carriageway lanes (7.3m wide x 144m long:
+#   16 full painted center-line cycles measured between y=335 and y=685 with 1:3.55 mark:gap ratio
+#   and 18m alternate-gap cat's-eye studs, matching UK TSRGD Diagram 1005.1 2m mark + 7m gap = 9m).
+#   corridor_only=True excludes separated opposite-carriageway vehicles behind the central barrier.
+# - Speed thresholds (55 / 70 km/h) reflect a temporary incident/roadworks limit in active traffic.
 # - Restricted polygon covers the right-hand hard shoulder where emergency vehicle #11 travels.
 DEFAULT_GEOMETRY: Dict[str, Any] = {
     "counting_line": {
@@ -69,13 +70,13 @@ DEFAULT_GEOMETRY: Dict[str, Any] = {
             [180.0, 680.0],
         ],
         "width_m": 7.3,
-        "length_m": 120.0,
+        "length_m": 144.0,
         "dominant_direction": "forward",
         "corridor_only": True,
     },
     "alerts": {
-        "speed_limit_kmh": 70.0,
-        "excessive_speed_kmh": 100.0,
+        "speed_limit_kmh": 55.0,
+        "excessive_speed_kmh": 70.0,
         "restricted_polygon": [
             [865.0, 290.0],
             [1010.0, 290.0],
@@ -105,8 +106,8 @@ class CalibrationPayload(BaseModel):
 
 
 class AlertsPayload(BaseModel):
-    speed_limit_kmh: float = 70.0
-    excessive_speed_kmh: float = 100.0
+    speed_limit_kmh: float = 55.0
+    excessive_speed_kmh: float = 70.0
     restricted_polygon: List[List[float]] = Field(default_factory=list)
     enable_speed_limit: bool = True
     enable_excessive_speed: bool = True

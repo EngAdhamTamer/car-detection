@@ -197,40 +197,43 @@ class PerspectiveCalibrator:
         self,
         tracks: Dict[int, List[Dict[str, Any]]],
         *,
-        window_seconds: float = 0.60,
-        min_dt: float = 0.32,
-        max_plausible_kmh: float = 200.0,
+        window_seconds: float = 0.80,
+        min_dt: float = 0.44,
+        max_dt: float = 1.15,
+        max_plausible_kmh: float = 180.0,
+        max_accel_ms2: float = 8.0,
     ) -> Dict[int, Dict[str, Any]]:
         """Estimate per-frame speeds (km/h) and net travel vectors for tracks.
 
         Uses the bottom-center of each bounding box as the road-plane contact
-        point. Speed is estimated as Euclidean displacement in metres divided by
-        elapsed time over a sliding temporal window, guarded against sudden
-        occlusion-recovery box jumps and smoothed with a rolling median.
+        point. To eliminate false velocity spikes caused by occlusion unmasking
+        (where ``y2`` drops abruptly while the vehicle roof stays steady), each
+        candidate frame pair is checked for aspect/scale consistency (``dh`` vs
+        ``dw``). Pairwise speeds in a sliding temporal window are combined via
+        median-of-slopes, smoothed with a rolling median, and bounded by a
+        zero-phase bidirectional physical acceleration limiter (``max_accel_ms2``).
         """
         results: Dict[int, Dict[str, Any]] = {}
         dom_x, dom_y = self.dominant_unit_vector
         enforce_corridor = self.config.corridor_only
         hypot = math.hypot
+        max_dv_per_s = max_accel_ms2 * 3.6  # km/h per second
 
         for track_id, obs in tracks.items():
-            n = len(obs)
-            world_pts: List[Optional[Tuple[float, float]]] = [None] * n
             corridor_world: List[Tuple[int, float, Tuple[float, float]]] = []
-            timestamps: List[float] = [0.0] * n
-            frame_indices: List[int] = [0] * n
-            box_heights: List[float] = [1.0] * n
+            # Valid speed-region points: (frame_idx, timestamp, wx, wy, h, w)
+            speed_pts: List[Tuple[int, float, float, float, float, float]] = []
 
-            for i, item in enumerate(obs):
+            for item in obs:
                 x1, y1, x2, y2 = item["bbox"]
                 gx = 0.5 * (x1 + x2)
                 gy = float(y2)
                 ts = float(item["timestamp"])
                 fidx = int(item["frame_idx"])
-                timestamps[i] = ts
-                frame_indices[i] = fidx
                 h = float(y2 - y1)
-                box_heights[i] = h if h > 1.0 else 1.0
+                w = float(x2 - x1)
+                h = h if h > 1.0 else 1.0
+                w = w if w > 1.0 else 1.0
 
                 p_any = self.project_point(
                     gx,
@@ -241,60 +244,86 @@ class PerspectiveCalibrator:
                 if p_any is not None:
                     corridor_world.append((fidx, ts, p_any))
                     if self._min_reliable_img_y <= gy <= self._max_reliable_img_y:
-                        world_pts[i] = p_any
+                        speed_pts.append((fidx, ts, p_any[0], p_any[1], h, w))
 
-            raw_speeds: List[Optional[float]] = [None] * n
-            max_dt = window_seconds * 1.6
+            # 1) Stride-sampled pairwise median speeds over [min_dt, max_dt] window
+            #    with occlusion-aspect consistency guard.
+            n_sp = len(speed_pts)
+            raw_f: List[int] = []
+            raw_t: List[float] = []
+            raw_v: List[float] = []
 
-            for i in range(n):
-                p_cur = world_pts[i]
-                if p_cur is None:
-                    continue
-                t_cur = timestamps[i]
-                h_cur = box_heights[i]
+            if n_sp >= 10:
+                stride = 3 if n_sp > 20 else 1
+                for i in range(n_sp):
+                    fi, ti, wxi, wyi, hi, wi = speed_pts[i]
+                    slopes: List[float] = []
+                    lo = i - 27 if i > 27 else 0
+                    hi_idx = i + 28 if i + 28 < n_sp else n_sp
+                    for j in range(lo, hi_idx, stride):
+                        if j == i:
+                            continue
+                        _, tj, wxj, wyj, hj, wj = speed_pts[j]
+                        dt = abs(ti - tj)
+                        if dt < min_dt or dt > max_dt:
+                            continue
+                        min_h = hi if hi < hj else hj
+                        min_w = wi if wi < wj else wj
+                        dh_rel = abs(hi - hj) / min_h
+                        dw_rel = abs(wi - wj) / min_w
+                        # Reject occlusion-unmasking pairs where box height shifts
+                        # disproportionately relative to box width.
+                        if abs(dh_rel - dw_rel) > 0.10 or dh_rel > 0.22:
+                            continue
+                        spd = (hypot(wxi - wxj, wyi - wyj) / dt) * 3.6
+                        if 0.0 <= spd <= max_plausible_kmh:
+                            slopes.append(spd)
 
-                best_j = -1
-                best_diff = 1e9
-                for j in range(i - 1, -1, -1):
-                    dt = t_cur - timestamps[j]
-                    if dt < min_dt:
-                        continue
-                    if dt > max_dt:
-                        break
-                    if world_pts[j] is None:
-                        continue
-                    h_prev = box_heights[j]
-                    if abs(h_cur - h_prev) > 0.35 * h_prev:
-                        continue
-                    diff = abs(dt - window_seconds)
-                    if diff < best_diff:
-                        best_diff = diff
-                        best_j = j
+                    if len(slopes) >= 4:
+                        slopes.sort()
+                        raw_f.append(fi)
+                        raw_t.append(ti)
+                        raw_v.append(slopes[len(slopes) // 2])
 
-                if best_j < 0:
-                    continue
-
-                p_prev = world_pts[best_j]
-                assert p_prev is not None
-                dt = t_cur - timestamps[best_j]
-                dist_m = hypot(p_cur[0] - p_prev[0], p_cur[1] - p_prev[1])
-                speed_kmh = (dist_m / dt) * 3.6
-                if 0.0 <= speed_kmh <= max_plausible_kmh:
-                    raw_speeds[i] = speed_kmh
-
-            # Rolling median smoothing requiring >= 5 valid samples in neighborhood.
             smoothed_by_frame: Dict[int, Optional[float]] = {}
             valid_speeds: List[float] = []
-            for i in range(n):
-                lo = i - 5 if i > 5 else 0
-                hi = i + 4 if i + 4 < n else n
-                neighborhood = [s for s in raw_speeds[lo:hi] if s is not None]
-                if len(neighborhood) >= 5:
-                    med = round(_fast_median(neighborhood), 1)
-                    smoothed_by_frame[frame_indices[i]] = med
-                    valid_speeds.append(med)
-                else:
-                    smoothed_by_frame[frame_indices[i]] = None
+
+            m = len(raw_v)
+            if m >= 6:
+                # 2) Rolling median (window = 11) to suppress isolated outliers.
+                med_v: List[float] = [0.0] * m
+                for k in range(m):
+                    lo = k - 5 if k > 5 else 0
+                    hi_k = k + 6 if k + 6 < m else m
+                    med_v[k] = _fast_median(raw_v[lo:hi_k])
+
+                # 3) Zero-phase bidirectional physical acceleration clamp (<= max_accel_ms2).
+                fwd = list(med_v)
+                for k in range(1, m):
+                    dt = raw_t[k] - raw_t[k - 1]
+                    if dt < 0.04:
+                        dt = 0.04
+                    lim = max_dv_per_s * dt
+                    if fwd[k] > fwd[k - 1] + lim:
+                        fwd[k] = fwd[k - 1] + lim
+                    elif fwd[k] < fwd[k - 1] - lim:
+                        fwd[k] = fwd[k - 1] - lim
+
+                bwd = list(med_v)
+                for k in range(m - 2, -1, -1):
+                    dt = raw_t[k + 1] - raw_t[k]
+                    if dt < 0.04:
+                        dt = 0.04
+                    lim = max_dv_per_s * dt
+                    if bwd[k] > bwd[k + 1] + lim:
+                        bwd[k] = bwd[k + 1] + lim
+                    elif bwd[k] < bwd[k + 1] - lim:
+                        bwd[k] = bwd[k + 1] - lim
+
+                for k in range(m):
+                    val = round(0.5 * (fwd[k] + bwd[k]), 1)
+                    smoothed_by_frame[raw_f[k]] = val
+                    valid_speeds.append(val)
 
             # Net travel direction strictly within the calibrated carriageway corridor.
             direction_alignment: Optional[float] = None

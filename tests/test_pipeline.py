@@ -232,3 +232,40 @@ def test_api_end_to_end_acceptance() -> None:
         assert uncal_body["alerts"]["summary"]["by_rule"]["speed_limit"] == 0
         assert uncal_body["alerts"]["summary"]["by_rule"]["restricted_zone"] > 0
 
+
+def test_no_unphysical_speed_spikes_and_alert_matches_box_speed() -> None:
+    """Ensure occlusion-unmasking spikes are eliminated and box/alert speeds match."""
+    with TestClient(app) as client:
+        payload = client.get("/api/state").json()
+        fps = float(payload["video"]["fps"])
+        analysis = payload["initial_analysis"]
+        frame_speeds = analysis["frame_speeds"]
+
+        # Reconstruct per-track time-ordered speeds and check 0.12s delta <= 5.0 km/h.
+        by_track: dict[str, list[tuple[int, float]]] = {}
+        for f_str, tid_map in frame_speeds.items():
+            fidx = int(f_str)
+            for tid_str, spd in tid_map.items():
+                by_track.setdefault(tid_str, []).append((fidx, float(spd)))
+
+        assert len(by_track) >= 15
+        for tid_str, series in by_track.items():
+            series.sort(key=lambda x: x[0])
+            for k in range(1, len(series)):
+                dt = (series[k][0] - series[k - 1][0]) / fps
+                if dt > 0:
+                    delta_per_012s = abs(series[k][1] - series[k - 1][1]) * (0.12 / dt)
+                    assert delta_per_012s <= 5.0, (
+                        f"Track #{tid_str} jumped {delta_per_012s:.2f} km/h per 0.12s "
+                        f"between frames {series[k-1][0]} and {series[k][0]}"
+                    )
+
+        # Every speed alert's reported speed must match the exact frame speed on the box.
+        for alert in analysis["alerts"]["alerts"]:
+            if alert["rule"] in ("speed_limit", "excessive_speed"):
+                f_str = str(alert["frame_idx"])
+                tid_str = str(alert["track_id"])
+                assert f_str in frame_speeds and tid_str in frame_speeds[f_str]
+                assert alert["speed_kmh"] == pytest.approx(frame_speeds[f_str][tid_str], abs=0.15)
+
+

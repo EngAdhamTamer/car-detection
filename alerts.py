@@ -21,8 +21,8 @@ import numpy as np
 class AlertThresholds:
     """User-configurable alert thresholds and restricted zone polygon."""
 
-    speed_limit_kmh: float = 70.0
-    excessive_speed_kmh: float = 100.0
+    speed_limit_kmh: float = 55.0
+    excessive_speed_kmh: float = 70.0
     restricted_polygon: Tuple[Tuple[float, float], ...] = ()
     enable_speed_limit: bool = True
     enable_excessive_speed: bool = True
@@ -33,8 +33,8 @@ class AlertThresholds:
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "AlertThresholds":
         if not data:
             return cls()
-        speed_limit = float(data.get("speed_limit_kmh", 70.0))
-        excessive = float(data.get("excessive_speed_kmh", 100.0))
+        speed_limit = float(data.get("speed_limit_kmh", 55.0))
+        excessive = float(data.get("excessive_speed_kmh", 70.0))
         if speed_limit <= 0 or excessive <= 0:
             raise ValueError("Speed thresholds must be positive numbers.")
         if excessive < speed_limit:
@@ -73,7 +73,7 @@ def evaluate_alerts(
     thresholds: AlertThresholds,
     *,
     min_zone_frames: int = 3,
-    min_speed_frames: int = 3,
+    min_speed_frames: int = 8,
     wrong_way_alignment_threshold: float = -0.55,
 ) -> Dict[str, Any]:
     """Evaluate all four safety rules and return deduplicated alert events.
