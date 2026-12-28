@@ -106,7 +106,7 @@
     trackTrails: new Map(), // track_id -> Array<{frame_idx, cx, cy}>
 
     // Interactive geometry (in video pixel coordinates)
-    countingLine: { p1: [15, 265], p2: [1110, 485] },
+    countingLine: { p1: [15, 265], p2: [945, 452] },
     calibration: {
       enabled: false,
       points: [],
@@ -617,19 +617,20 @@
       ctx.restore();
     }
 
-    // 3. Counting line overlay
+    // 3. Counting line overlay (distinct emerald green so it never blends with cyan car trails)
     if (dom.toggleLine.checked && state.countingLine) {
       const p1 = videoToCanvas(state.countingLine.p1[0], state.countingLine.p1[1]);
       const p2 = videoToCanvas(state.countingLine.p2[0], state.countingLine.p2[1]);
+      const LINE_COLOR = "#10e691";
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(p1[0], p1[1]);
       ctx.lineTo(p2[0], p2[1]);
-      ctx.strokeStyle = "#22d3ee";
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = LINE_COLOR;
+      ctx.lineWidth = 3.2;
       ctx.stroke();
 
-      // Draw normal direction badges (Side A vs Side B) at line midpoint
+      // Draw COUNT LINE badge + directional Side A / Side B tags along the line
       const mx = (p1[0] + p2[0]) * 0.5;
       const my = (p1[1] + p2[1]) * 0.5;
       const dx = p2[0] - p1[0];
@@ -639,23 +640,39 @@
       const nx = -dy / len;
       const ny = dx / len;
 
+      // Clear "COUNT LINE" label positioned along the line at 66% (clear asphalt gap on sample clip)
+      const lx = p1[0] + dx * 0.66;
+      const ly = p1[1] + dy * 0.66;
+      ctx.font = "700 11px -apple-system, sans-serif";
+      const clText = "COUNT LINE";
+      const clW = ctx.measureText(clText).width;
+      const bx = lx - nx * 18 - clW / 2 - 7;
+      const by = ly - ny * 18 - 10;
+      ctx.fillStyle = "rgba(11, 15, 22, 0.92)";
+      ctx.fillRect(bx, by, clW + 14, 19);
+      ctx.strokeStyle = LINE_COLOR;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(bx, by, clW + 14, 19);
+      ctx.fillStyle = LINE_COLOR;
+      ctx.fillText(clText, bx + 7, by + 13);
+
       drawSideTag(mx - nx * 20, my - ny * 20, "Side A");
       drawSideTag(mx + nx * 20, my + ny * 20, "Side B");
-      drawArrow(mx - nx * 10, my - ny * 10, mx + nx * 12, my + ny * 12, "#22d3ee", 2);
+      drawArrow(mx - nx * 10, my - ny * 10, mx + nx * 12, my + ny * 12, LINE_COLOR, 2);
 
       const hot0 = (state.hoverTarget && state.hoverTarget.type === "line" && state.hoverTarget.index === 0) ||
                    (state.dragTarget && state.dragTarget.type === "line" && state.dragTarget.index === 0);
       const hot1 = (state.hoverTarget && state.hoverTarget.type === "line" && state.hoverTarget.index === 1) ||
                    (state.dragTarget && state.dragTarget.type === "line" && state.dragTarget.index === 1);
-      drawHandle(p1[0], p1[1], "Line A", "#22d3ee", hot0);
-      drawHandle(p2[0], p2[1], "Line B", "#22d3ee", hot1);
+      drawHandle(p1[0], p1[1], "Line A", LINE_COLOR, hot0);
+      drawHandle(p2[0], p2[1], "Line B", LINE_COLOR, hot1);
       ctx.restore();
     }
 
     // 4. Draft drawing preview
     if (state.mode !== "drag" && state.draftPoints.length > 0) {
       const pts = state.draftPoints.map(([x, y]) => videoToCanvas(x, y));
-      const color = state.mode === "line" ? "#22d3ee" : state.mode === "calibration" ? "#f59e0b" : "#f43f5e";
+      const color = state.mode === "line" ? "#10e691" : state.mode === "calibration" ? "#f59e0b" : "#f43f5e";
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(pts[0][0], pts[0][1]);
@@ -766,9 +783,9 @@
     ctx.save();
     ctx.font = "650 10px -apple-system, sans-serif";
     const tw = ctx.measureText(text).width;
-    ctx.fillStyle = "rgba(11, 15, 22, 0.8)";
+    ctx.fillStyle = "rgba(11, 15, 22, 0.85)";
     ctx.fillRect(x - tw / 2 - 4, y - 8, tw + 8, 15);
-    ctx.fillStyle = "#67e8f9";
+    ctx.fillStyle = "#6ee7b7";
     ctx.fillText(text, x - tw / 2, y + 3);
     ctx.restore();
   }

@@ -59,7 +59,7 @@ DEFAULT_CACHE_PATH = DATA_DIR / "tracks_cache.json"
 DEFAULT_GEOMETRY: Dict[str, Any] = {
     "counting_line": {
         "p1": [15.0, 265.0],
-        "p2": [1110.0, 485.0],
+        "p2": [945.0, 452.0],
     },
     "calibration": {
         "enabled": True,

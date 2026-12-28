@@ -298,22 +298,45 @@ def export_annotated_video(
                 odraw.rounded_rectangle([zcx - 62, zcy - 11, zcx + 62, zcy + 11], radius=4, fill=(136, 19, 55, 215))
                 odraw.text((zcx - 53, zcy - 6), "RESTRICTED ZONE", fill=(255, 228, 230, 255), font=fonts["badge"])
 
-            # 3. Counting line + crossing ripples
-            odraw.line([lp1, lp2], fill=(34, 211, 238, 245), width=3)
+            # 3. Counting line (distinct emerald green so it never blends with cyan car trails)
+            line_rgb = (16, 230, 145)
+            odraw.line([lp1, lp2], fill=(*line_rgb, 250), width=4)
             for px, py in (lp1, lp2):
                 odraw.ellipse(
                     [px - 7, py - 7, px + 7, py + 7],
-                    fill=(34, 211, 238, 255),
+                    fill=(*line_rgb, 255),
                     outline=(11, 15, 22, 255),
                     width=2,
                 )
+
+            # Clear "COUNT LINE" label positioned alongside the line over the open center divider
+            ldx = lp2[0] - lp1[0]
+            ldy = lp2[1] - lp1[1]
+            llen = math.hypot(ldx, ldy) or 1.0
+            lnx = -ldy / llen
+            lny = ldx / llen
+            cl_x = lp1[0] + ldx * 0.66 - lnx * 20
+            cl_y = lp1[1] + ldy * 0.66 - lny * 20
+            cl_text = "COUNT LINE"
+            cl_box = odraw.textbbox((0, 0), cl_text, font=fonts["head"])
+            cl_w = cl_box[2] - cl_box[0]
+            cl_h = cl_box[3] - cl_box[1]
+            odraw.rounded_rectangle(
+                [cl_x - cl_w / 2 - 9, cl_y - cl_h / 2 - 5, cl_x + cl_w / 2 + 9, cl_y + cl_h / 2 + 5],
+                radius=4,
+                fill=(11, 15, 22, 235),
+                outline=(*line_rgb, 255),
+                width=2,
+            )
+            odraw.text((cl_x - cl_w / 2, cl_y - cl_h / 2 - 1), cl_text, fill=(*line_rgb, 255), font=fonts["head"])
+
             for ev in crossing_events:
                 age = fidx - ev["frame_idx"]
                 if 0 <= age <= 10:
                     ex, ey = ev["point"]
                     rad = 8 + age * 2.5
                     alpha = int(230 * (1.0 - age / 11.0))
-                    odraw.ellipse([ex - rad, ey - rad, ex + rad, ey + rad], outline=(34, 211, 238, alpha), width=3)
+                    odraw.ellipse([ex - rad, ey - rad, ex + rad, ey + rad], outline=(*line_rgb, alpha), width=3)
 
             # 4. Trails & Detections
             frame_dets = frames_data[fidx]["detections"]
@@ -428,7 +451,7 @@ def export_annotated_video(
             tot_ba = counts["totals"]["B->A"]
             tot_all = counts["totals"]["total"]
 
-            sdraw.text((sx + pad, y), "LIVE COUNTING LINE", fill=(103, 232, 249, 255), font=fonts["head"])
+            sdraw.text((sx + pad, y), "LIVE COUNTING LINE", fill=(52, 211, 153, 255), font=fonts["head"])
             sdraw.text((out_w - pad - 58, y + 1), "Measured", fill=(100, 116, 139, 255), font=fonts["sub"])
             y += 22
 
@@ -436,7 +459,7 @@ def export_annotated_video(
             kpis = [("A -> B", live_ab, tot_ab), ("B -> A", live_ba, tot_ba), ("TOTAL", live_tot, tot_all)]
             for i, (klbl, kval, kclip) in enumerate(kpis):
                 bx = sx + pad + i * (box_w + 6)
-                border = (34, 211, 238, 95) if i == 2 else (226, 232, 240, 25)
+                border = (16, 230, 145, 110) if i == 2 else (226, 232, 240, 25)
                 sdraw.rounded_rectangle([bx, y, bx + box_w, y + 54], radius=6, fill=(24, 33, 48, 255), outline=border)
                 sdraw.text((bx + 8, y + 6), klbl, fill=(148, 163, 184, 255), font=fonts["badge"])
                 sdraw.text((bx + 8, y + 22), str(kval), fill=(248, 250, 252, 255), font=fonts["kpi"])
