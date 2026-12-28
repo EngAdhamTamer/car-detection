@@ -14,16 +14,16 @@
     <header class="header">
       <h1>RoadVision</h1>
       <p class="header-lead">Automated vehicle counting, speed estimation, and safety alerts from a fixed traffic camera.</p>
-      <p class="header-tech" id="header-tech">YOLOv8n &middot; ByteTrack &middot; 4-point ground-plane homography &middot; Runs offline in your browser</p>
+      <p class="header-tech">YOLOv8n &middot; ByteTrack &middot; 4-point ground-plane homography &middot; Runs entirely in your browser</p>
     </header>
 
     <div id="error-banner" class="error-banner" hidden role="alert">
       <span id="error-banner-text"></span>
     </div>
 
-    <!-- 2 & 3. Hero video column + single unified sidebar -->
+    <!-- 2, 3 & 4. CSS Grid areas: desktop balances hero+disclosures beside sidebar; mobile puts sidebar (Counts) above disclosures -->
     <main class="layout">
-      <section class="hero-column" aria-label="Traffic video analysis">
+      <section class="hero-media" aria-label="Traffic video analysis">
         <div class="video-frame" id="video-stage">
           <video id="video-player" preload="auto" muted playsinline></video>
           <canvas id="overlay-canvas"></canvas>
@@ -61,37 +61,37 @@
               <label class="toggle-item"><input id="toggle-zone" type="checkbox" checked /><span>Zone</span></label>
             </div>
             <div class="overlay-right">
-              <span class="hint-text" id="line-hint">Drag line endpoints to recount</span>
+              <span class="hint-text">Drag line endpoints to recount</span>
               <button id="btn-reset-line" class="btn-link" type="button" hidden>Reset line</button>
             </div>
           </div>
         </div>
-
-        <!-- 4. Collapsed one-line disclosure rows below the video -->
-        <div class="disclosures" aria-label="Methodology notes">
-          <details class="disclosure-row">
-            <summary>
-              <span class="disclosure-label">Cached vs. live</span>
-              <span class="disclosure-preview">Detections are precomputed; line counts and alerts recompute live in your browser</span>
-            </summary>
-            <p class="disclosure-body">
-              Object detections and ByteTrack IDs (68 tracks across 402 frames) were produced offline by local <code>yolov8n.pt</code> and bundled as a static JSON file so this demo opens immediately with zero runtime network calls. Dragging the counting line or editing alert rules runs the exact counting and rule logic live in JavaScript.
-            </p>
-          </details>
-
-          <details class="disclosure-row">
-            <summary>
-              <span class="disclosure-label">Measured vs. estimated</span>
-              <span class="disclosure-preview">Boxes, IDs, crossings and zone entries are measured; classes and speeds are estimated</span>
-            </summary>
-            <p class="disclosure-body">
-              Bounding boxes, track IDs, line crossings, and restricted-zone entries are measured directly in image and frame space. Vehicle classes carry YOLOv8 classification confidence, and speeds in km/h are geometric estimates derived from a 4-point ground-plane homography (7.3 m &times; 144 m, UK TSRGD 1005.1 lane markings) without radar ground truth.
-            </p>
-          </details>
-        </div>
       </section>
 
-      <!-- Single unified sidebar: Counts -> Alerts -> Speed -->
+      <!-- Collapsed one-line disclosures (sit at bottom of left column on desktop; below sidebar on mobile) -->
+      <section class="disclosures" aria-label="Methodology notes">
+        <details class="disclosure-row">
+          <summary>
+            <span class="disclosure-label">Cached vs. live</span>
+            <span class="disclosure-preview">Detections are precomputed; line counts and alerts recompute live in your browser</span>
+          </summary>
+          <p class="disclosure-body">
+            Object detections and ByteTrack IDs (68 tracks across 402 frames) were precomputed with local <code>yolov8n.pt</code> and bundled as a static JSON file alongside the sample clip. The page runs entirely in your browser with no backend server&mdash;dragging the counting line or editing alert rules recomputes counts and alerts live in JavaScript.
+          </p>
+        </details>
+
+        <details class="disclosure-row">
+          <summary>
+            <span class="disclosure-label">Measured vs. estimated</span>
+            <span class="disclosure-preview">Boxes, IDs, crossings and zone entries are measured; classes and speeds are estimated</span>
+          </summary>
+          <p class="disclosure-body">
+            Bounding boxes, track IDs, line crossings, and restricted-zone entries are measured directly in image and frame space. Vehicle classes carry YOLOv8 classification confidence, and speeds in km/h are geometric estimates derived from a 4-point ground-plane homography (7.3 m &times; 144 m, UK TSRGD 1005.1 lane markings) without radar ground truth.
+          </p>
+        </details>
+      </section>
+
+      <!-- Single unified sidebar: Counts -> Alerts (full flow, no inner scrollbar) -> Speed -->
       <aside class="sidebar" aria-label="Analytics summary">
         <!-- Block 1: Counts (total first, then A -> B and B -> A) -->
         <section class="sidebar-block" aria-labelledby="heading-counts">
@@ -132,7 +132,7 @@
           </table>
         </section>
 
-        <!-- Block 2: Alerts with per-rule count -->
+        <!-- Block 2: Alerts (all alerts in document flow, zero nested scrollbox) -->
         <section class="sidebar-block" aria-labelledby="heading-alerts">
           <div class="block-head">
             <h2 id="heading-alerts">Alerts</h2>
@@ -217,10 +217,10 @@
       </aside>
     </main>
 
-    <!-- 5. Closing strip: one question inviting contact, one link -->
+    <!-- 5. Closing strip: one question inviting contact, one direct LinkedIn contact link -->
     <footer class="closing-strip">
       <span>Want traffic analytics tailored to your camera feeds?</span>
-      <a href="https://github.com/EngAdhamTamer/car-detection" target="_blank" rel="noopener">Get in touch &rarr;</a>
+      <a href="https://www.linkedin.com/in/adhamtamer/" target="_blank" rel="noopener">Message Adham on LinkedIn &rarr;</a>
     </footer>
   </div>
 
