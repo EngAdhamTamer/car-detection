@@ -60,6 +60,7 @@
     inputCalWidth: document.getElementById("input-cal-width"),
     inputCalLength: document.getElementById("input-cal-length"),
     selectDominantDir: document.getElementById("select-dominant-dir"),
+    selectCorridorScope: document.getElementById("select-corridor-scope"),
     btnApplyCal: document.getElementById("btn-apply-cal"),
     btnRedrawCal: document.getElementById("btn-redraw-cal"),
     btnClearCal: document.getElementById("btn-clear-cal"),
@@ -82,6 +83,7 @@
 
     inputConf: document.getElementById("input-conf"),
     btnRerunYolo: document.getElementById("btn-rerun-yolo"),
+    btnExportMp4: document.getElementById("btn-export-mp4"),
     inputVideoUpload: document.getElementById("input-video-upload"),
     btnResetSample: document.getElementById("btn-reset-sample"),
     jobBanner: document.getElementById("job-banner"),
@@ -109,12 +111,13 @@
       enabled: false,
       points: [],
       width_m: 7.3,
-      length_m: 60.0,
+      length_m: 120.0,
       dominant_direction: "forward",
+      corridor_only: true,
     },
     alertsConfig: {
-      speed_limit_kmh: 28.0,
-      excessive_speed_kmh: 42.0,
+      speed_limit_kmh: 70.0,
+      excessive_speed_kmh: 100.0,
       restricted_polygon: [],
       enable_speed_limit: true,
       enable_excessive_speed: true,
@@ -295,8 +298,9 @@
 
   function syncControlsFromState() {
     dom.inputCalWidth.value = state.calibration.width_m ?? 7.3;
-    dom.inputCalLength.value = state.calibration.length_m ?? 60;
+    dom.inputCalLength.value = state.calibration.length_m ?? 120;
     dom.selectDominantDir.value = state.calibration.dominant_direction || "forward";
+    dom.selectCorridorScope.value = state.calibration.corridor_only === false ? "full" : "corridor";
 
     dom.inputSpeedLimit.value = state.alertsConfig.speed_limit_kmh;
     dom.inputExcessiveSpeed.value = state.alertsConfig.excessive_speed_kmh;
@@ -1085,11 +1089,17 @@
     state.calibration.width_m = w;
     state.calibration.length_m = l;
     state.calibration.dominant_direction = dom.selectDominantDir.value;
+    state.calibration.corridor_only = dom.selectCorridorScope.value !== "full";
     scheduleAnalyze(true);
   });
 
   dom.selectDominantDir.addEventListener("change", () => {
     state.calibration.dominant_direction = dom.selectDominantDir.value;
+    if (state.calibration.enabled) scheduleAnalyze(true);
+  });
+
+  dom.selectCorridorScope.addEventListener("change", () => {
+    state.calibration.corridor_only = dom.selectCorridorScope.value !== "full";
     if (state.calibration.enabled) scheduleAnalyze(true);
   });
 
@@ -1152,6 +1162,48 @@
     updatePlayButton();
     seekToFrame(fidx);
     renderAlertsPanel(fidx);
+  });
+
+  // Export annotated MP4 with current UI configuration
+  dom.btnExportMp4.addEventListener("click", async () => {
+    const origText = dom.btnExportMp4.textContent;
+    dom.btnExportMp4.disabled = true;
+    dom.btnExportMp4.textContent = "Rendering MP4…";
+    hideError();
+    try {
+      const resp = await fetch("/api/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          counting_line: state.countingLine,
+          calibration: state.calibration,
+          alerts: state.alertsConfig,
+        }),
+      });
+      if (!resp.ok) {
+        let msg = `Export failed (HTTP ${resp.status})`;
+        try {
+          const errBody = await resp.json();
+          if (errBody.detail) msg = errBody.detail;
+        } catch (_) {}
+        showError(msg);
+        return;
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "roadvision_annotated.mp4";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      showError(`Export failed: ${err.message}`);
+    } finally {
+      dom.btnExportMp4.disabled = false;
+      dom.btnExportMp4.textContent = origText;
+    }
   });
 
   // Live YOLOv8 re-run & Video upload

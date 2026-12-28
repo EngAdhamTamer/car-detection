@@ -21,8 +21,8 @@ import numpy as np
 class AlertThresholds:
     """User-configurable alert thresholds and restricted zone polygon."""
 
-    speed_limit_kmh: float = 40.0
-    excessive_speed_kmh: float = 60.0
+    speed_limit_kmh: float = 70.0
+    excessive_speed_kmh: float = 100.0
     restricted_polygon: Tuple[Tuple[float, float], ...] = ()
     enable_speed_limit: bool = True
     enable_excessive_speed: bool = True
@@ -33,8 +33,8 @@ class AlertThresholds:
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "AlertThresholds":
         if not data:
             return cls()
-        speed_limit = float(data.get("speed_limit_kmh", 40.0))
-        excessive = float(data.get("excessive_speed_kmh", 60.0))
+        speed_limit = float(data.get("speed_limit_kmh", 70.0))
+        excessive = float(data.get("excessive_speed_kmh", 100.0))
         if speed_limit <= 0 or excessive <= 0:
             raise ValueError("Speed thresholds must be positive numbers.")
         if excessive < speed_limit:
@@ -137,8 +137,12 @@ def evaluate_alerts(
     }
 
     poly_np: Optional[np.ndarray] = None
+    poly_bounds: Optional[Tuple[float, float, float, float]] = None
     if has_polygon and thresholds.enable_restricted_zone:
         poly_np = np.array(thresholds.restricted_polygon, dtype=np.float32)
+        xs = [p[0] for p in thresholds.restricted_polygon]
+        ys = [p[1] for p in thresholds.restricted_polygon]
+        poly_bounds = (min(xs), max(xs), min(ys), max(ys))
 
     alerts: List[Dict[str, Any]] = []
 
@@ -243,7 +247,8 @@ def evaluate_alerts(
                 )
 
         # --- Rule 4: Entry into restricted polygon (works with or without calibration) ---
-        if poly_np is not None:
+        if poly_np is not None and poly_bounds is not None:
+            min_px, max_px, min_py, max_py = poly_bounds
             consecutive_inside = 0
             entry_obs: Optional[Dict[str, Any]] = None
             for item in obs:
@@ -251,7 +256,11 @@ def evaluate_alerts(
                 # Test road-contact point (bottom-center) against the restricted polygon.
                 gx = 0.5 * (x1 + x2)
                 gy = float(y2)
-                inside = cv2.pointPolygonTest(poly_np, (gx, gy), False) >= 0
+                inside = (
+                    min_px <= gx <= max_px
+                    and min_py <= gy <= max_py
+                    and cv2.pointPolygonTest(poly_np, (gx, gy), False) >= 0
+                )
                 if inside:
                     consecutive_inside += 1
                     if entry_obs is None:

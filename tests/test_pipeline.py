@@ -123,6 +123,27 @@ def test_tracking_refuses_missing_local_weights() -> None:
         run_tracking(Path("data/sample_traffic.mp4"), weights_path=Path("models/does_not_exist.pt"))
 
 
+def test_corridor_excludes_opposite_carriageway_and_detects_real_wrong_way() -> None:
+    cfg = CalibrationConfig(
+        points=((0.0, 0.0), (100.0, 0.0), (100.0, 200.0), (0.0, 200.0)),
+        width_m=10.0,
+        length_m=40.0,
+        dominant_direction="forward",
+        corridor_only=True,
+    )
+    cal = PerspectiveCalibrator(cfg)
+    # Track 1 drives wrong-way (-Y) INSIDE the calibrated carriageway (x=50 -> wx=5m).
+    in_wrong = [(50.0, 180.0 - 4.0 * i) for i in range(25)]
+    # Track 2 drives opposite direction (-Y) OUTSIDE the barrier (x=-50 -> wx=-5m).
+    out_opp = [(-50.0, 180.0 - 4.0 * i) for i in range(25)]
+
+    tracks = {1: _make_obs(1, in_wrong), 2: _make_obs(2, out_opp)}
+    kin = cal.estimate_track_kinematics(tracks)
+    res = evaluate_alerts(tracks, kin, AlertThresholds())
+    wrong_ids = [a["track_id"] for a in res["alerts"] if a["rule"] == "wrong_way"]
+    assert wrong_ids == [1]
+
+
 def test_api_end_to_end_acceptance() -> None:
     with TestClient(app) as client:
         # 1. Health & HTML UI
@@ -134,7 +155,8 @@ def test_api_end_to_end_acceptance() -> None:
         assert r_root.status_code == 200
         assert "RoadVision Traffic Analytics" in r_root.text
 
-        # 2. Initial state has real detections and all 4 alert rules firing
+        # 2. Initial state has real detections, realistic highway alerts, and zero false wrong-way
+        #    alerts from the separated opposite carriageway behind the median barrier.
         r_state = client.get("/api/state")
         assert r_state.status_code == 200
         payload = r_state.json()
@@ -143,10 +165,23 @@ def test_api_end_to_end_acceptance() -> None:
         by_rule = payload["initial_analysis"]["alerts"]["summary"]["by_rule"]
         assert by_rule["speed_limit"] > 0
         assert by_rule["excessive_speed"] > 0
-        assert by_rule["wrong_way"] > 0
+        assert by_rule["wrong_way"] == 0
         assert by_rule["restricted_zone"] > 0
 
-        # 3. Moving the counting line changes the counts
+        # 3. Flipping dominant direction inside the calibrated carriageway triggers real wrong-way alerts
+        cal_rev = dict(DEFAULT_GEOMETRY["calibration"], dominant_direction="reverse")
+        r_rev = client.post(
+            "/api/analyze",
+            json={
+                "counting_line": DEFAULT_GEOMETRY["counting_line"],
+                "calibration": cal_rev,
+                "alerts": DEFAULT_GEOMETRY["alerts"],
+            },
+        )
+        assert r_rev.status_code == 200
+        assert r_rev.json()["alerts"]["summary"]["by_rule"]["wrong_way"] > 0
+
+        # 4. Moving the counting line changes the counts
         base_total = payload["initial_analysis"]["counts"]["totals"]["total"]
         moved_req = {
             "counting_line": {"p1": [10.0, 50.0], "p2": [100.0, 50.0]},
@@ -157,13 +192,13 @@ def test_api_end_to_end_acceptance() -> None:
         assert r_moved.status_code == 200
         assert r_moved.json()["counts"]["totals"]["total"] != base_total
 
-        # 4. Changing calibration changes the speed readout
-        cal_double = dict(DEFAULT_GEOMETRY["calibration"], length_m=120.0)
+        # 5. Changing calibration changes the speed readout
+        cal_half = dict(DEFAULT_GEOMETRY["calibration"], length_m=60.0)
         r_cal = client.post(
             "/api/analyze",
             json={
                 "counting_line": DEFAULT_GEOMETRY["counting_line"],
-                "calibration": cal_double,
+                "calibration": cal_half,
                 "alerts": DEFAULT_GEOMETRY["alerts"],
             },
         )
@@ -178,9 +213,9 @@ def test_api_end_to_end_acceptance() -> None:
             for v in r_cal.json()["track_speeds"].values()
             if v["median_speed_kmh"] is not None
         ]
-        assert sum(new_speeds) / len(new_speeds) > sum(orig_speeds) / len(orig_speeds)
+        assert sum(new_speeds) / len(new_speeds) < sum(orig_speeds) / len(orig_speeds)
 
-        # 5. Clearing calibration hides all speed numbers honestly
+        # 6. Clearing calibration hides all speed numbers honestly
         r_uncal = client.post(
             "/api/analyze",
             json={
@@ -196,3 +231,4 @@ def test_api_end_to_end_acceptance() -> None:
         assert uncal_body["track_speeds"] == {}
         assert uncal_body["alerts"]["summary"]["by_rule"]["speed_limit"] == 0
         assert uncal_body["alerts"]["summary"]["by_rule"]["restricted_zone"] > 0
+

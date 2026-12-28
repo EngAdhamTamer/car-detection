@@ -34,6 +34,7 @@
           <input id="input-conf" type="number" min="0.10" max="0.85" step="0.05" value="0.25" />
         </label>
         <button id="btn-rerun-yolo" class="btn btn-secondary" type="button">Re-run YOLOv8 Live</button>
+        <button id="btn-export-mp4" class="btn btn-secondary" type="button" title="Render and download an annotated MP4 with current line, calibration, and alerts">Export MP4</button>
         <label class="btn btn-ghost file-upload-btn" for="input-video-upload">Upload Clip</label>
         <input id="input-video-upload" type="file" accept=".mp4,.mov,.avi,.mkv,.webm" hidden />
         <button id="btn-reset-sample" class="btn btn-ghost" type="button" hidden>Sample Clip</button>
@@ -241,13 +242,20 @@
           </label>
           <label class="field">
             <span>Length (m) <small>P1&ndash;P4</small></span>
-            <input id="input-cal-length" type="number" min="1" max="500" step="0.5" value="60" />
+            <input id="input-cal-length" type="number" min="1" max="500" step="1" value="120" />
           </label>
           <label class="field field-full">
             <span>Calibrated Dominant Travel Direction</span>
             <select id="select-dominant-dir">
               <option value="forward">Forward (P1/P2 &rarr; P4/P3, approaching camera)</option>
               <option value="reverse">Reverse (P4/P3 &rarr; P1/P2, receding from camera)</option>
+            </select>
+          </label>
+          <label class="field field-full">
+            <span>Calibration &amp; Wrong-Way Scope</span>
+            <select id="select-corridor-scope">
+              <option value="corridor" selected>Calibrated Carriageway Only (excludes opposite lanes behind barrier)</option>
+              <option value="full">Full Frame (undivided single carriageway)</option>
             </select>
           </label>
         </div>
@@ -270,11 +278,11 @@
           <div class="form-grid">
             <label class="field">
               <span>Speed Limit (km/h est.)</span>
-              <input id="input-speed-limit" type="number" min="5" max="200" step="1" value="28" />
+              <input id="input-speed-limit" type="number" min="5" max="200" step="1" value="70" />
             </label>
             <label class="field">
               <span>Excessive Speed (km/h est.)</span>
-              <input id="input-excessive-speed" type="number" min="5" max="250" step="1" value="42" />
+              <input id="input-excessive-speed" type="number" min="5" max="250" step="1" value="100" />
             </label>
           </div>
 

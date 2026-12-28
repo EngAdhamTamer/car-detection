@@ -50,7 +50,10 @@ DEFAULT_CACHE_PATH = DATA_DIR / "tracks_cache.json"
 
 # Default geometry matched to the real road markings of data/sample_traffic.mp4 (1280x720):
 # - Counting line spans both carriageways (left: receding B->A, right: approaching A->B).
-# - Calibration quad tracks the two approaching UK dual-carriageway lanes (7.3m x 60m).
+# - Calibration quad tracks the two approaching UK dual-carriageway lanes (7.3m wide x 120m long
+#   estimated from ~17 UK dashed lane-line cycles), with corridor_only=True so separated
+#   opposite-carriageway vehicles behind the central barrier do not trigger false wrong-way alerts.
+# - Speed thresholds (70 / 100 km/h) reflect realistic dual-carriageway / roadworks limits.
 # - Restricted polygon covers the right-hand hard shoulder where emergency vehicle #11 travels.
 DEFAULT_GEOMETRY: Dict[str, Any] = {
     "counting_line": {
@@ -66,12 +69,13 @@ DEFAULT_GEOMETRY: Dict[str, Any] = {
             [180.0, 680.0],
         ],
         "width_m": 7.3,
-        "length_m": 60.0,
+        "length_m": 120.0,
         "dominant_direction": "forward",
+        "corridor_only": True,
     },
     "alerts": {
-        "speed_limit_kmh": 28.0,
-        "excessive_speed_kmh": 42.0,
+        "speed_limit_kmh": 70.0,
+        "excessive_speed_kmh": 100.0,
         "restricted_polygon": [
             [865.0, 290.0],
             [1010.0, 290.0],
@@ -97,11 +101,12 @@ class CalibrationPayload(BaseModel):
     width_m: Optional[float] = None
     length_m: Optional[float] = None
     dominant_direction: str = "forward"
+    corridor_only: bool = True
 
 
 class AlertsPayload(BaseModel):
-    speed_limit_kmh: float = 28.0
-    excessive_speed_kmh: float = 42.0
+    speed_limit_kmh: float = 70.0
+    excessive_speed_kmh: float = 100.0
     restricted_polygon: List[List[float]] = Field(default_factory=list)
     enable_speed_limit: bool = True
     enable_excessive_speed: bool = True
@@ -308,12 +313,13 @@ def _default_geometry_for_video(width: int, height: int, is_sample: bool) -> Dic
             "enabled": False,
             "points": [],
             "width_m": 7.3,
-            "length_m": 40.0,
+            "length_m": 60.0,
             "dominant_direction": "forward",
+            "corridor_only": True,
         },
         "alerts": {
-            "speed_limit_kmh": 50.0,
-            "excessive_speed_kmh": 70.0,
+            "speed_limit_kmh": 70.0,
+            "excessive_speed_kmh": 100.0,
             "restricted_polygon": [],
             "enable_speed_limit": True,
             "enable_excessive_speed": True,
@@ -444,6 +450,30 @@ async def upload_video(file: UploadFile = File(...), conf_threshold: float = 0.2
 
     job = state.start_live_detection(dest, conf_threshold=conf_threshold)
     return JSONResponse({"status": "started", "filename": safe_name, "job": job})
+
+
+@app.post("/api/export")
+def export_video(req: AnalyzeRequest) -> FileResponse:
+    """Render and return an annotated H.264 MP4 using the current UI configuration."""
+    from export_demo import export_annotated_video
+
+    data = state.ensure_loaded()
+    with state.lock:
+        video_path = state.video_path
+
+    export_dir = DATA_DIR / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    out_path = export_dir / f"roadvision_export_{int(time.time())}.mp4"
+    geometry = {
+        "counting_line": req.counting_line.model_dump(),
+        "calibration": req.calibration.model_dump() if req.calibration is not None else {"enabled": False},
+        "alerts": req.alerts.model_dump(),
+    }
+    try:
+        export_annotated_video(video_path, data, geometry, out_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return FileResponse(out_path, media_type="video/mp4", filename="roadvision_annotated.mp4")
 
 
 @app.post("/api/video/reset")

@@ -4,12 +4,18 @@ All speeds produced by this module are geometric estimates derived from a 4-poin
 planar homography mapping image coordinates (pixels) to road-plane coordinates
 (metres). When no valid calibration is active, speed is explicitly returned as
 ``None`` (unavailable) — never invented or estimated from pixel displacement alone.
+
+By default (``corridor_only=True``), speed and dominant-direction checks are
+scoped laterally to the calibrated carriageway corridor (calibrated width plus
+adjacent shoulder margin), excluding separated opposite-direction carriageways
+behind a median barrier.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,21 +26,26 @@ class CalibrationConfig:
     """Four ground-plane corner points forming a known rectangle in metres.
 
     Points must be ordered clockwise starting from the far-left corner:
-        0: Top-Left (far-left)     -> (0, 0) m
-        1: Top-Right (far-right)   -> (width_m, 0) m
+        0: Top-Left (far-left)       -> (0, 0) m
+        1: Top-Right (far-right)     -> (width_m, 0) m
         2: Bottom-Right (near-right) -> (width_m, length_m) m
-        3: Bottom-Left (near-left) -> (0, length_m) m
+        3: Bottom-Left (near-left)   -> (0, length_m) m
 
     ``dominant_direction`` defines the expected legal travel direction along the
     calibrated road axis:
         - ``"forward"``: increasing ground-plane Y (top-to-bottom / approaching camera)
         - ``"reverse"``: decreasing ground-plane Y (bottom-to-top / receding from camera)
+
+    ``corridor_only`` restricts speed & wrong-way evaluation to vehicles inside
+    the calibrated carriageway's lateral corridor so separated opposite-direction
+    lanes behind a barrier do not trigger false wrong-way alerts.
     """
 
     points: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]
     width_m: float
     length_m: float
     dominant_direction: str = "forward"
+    corridor_only: bool = True
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["CalibrationConfig"]:
@@ -51,11 +62,13 @@ class CalibrationConfig:
         direction = str(data.get("dominant_direction", "forward")).lower()
         if direction not in ("forward", "reverse"):
             raise ValueError("dominant_direction must be 'forward' or 'reverse'.")
+        corridor_only = bool(data.get("corridor_only", True))
         return cls(
             points=pts,  # type: ignore[arg-type]
             width_m=width_m,
             length_m=length_m,
             dominant_direction=direction,
+            corridor_only=corridor_only,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -65,7 +78,17 @@ class CalibrationConfig:
             "width_m": self.width_m,
             "length_m": self.length_m,
             "dominant_direction": self.dominant_direction,
+            "corridor_only": self.corridor_only,
         }
+
+
+def _fast_median(values: List[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n & 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
 
 
 class PerspectiveCalibrator:
@@ -75,7 +98,6 @@ class PerspectiveCalibrator:
         self.config = config
         src = np.array(config.points, dtype=np.float32)
 
-        # Validate non-degenerate convex quad.
         area = float(cv2.contourArea(src))
         if area < 100.0:
             raise ValueError("Calibration quad area is too small; select four distinct road corners.")
@@ -101,13 +123,28 @@ class PerspectiveCalibrator:
         self.homography: np.ndarray = H.astype(np.float64)
         self.inv_homography: np.ndarray = np.linalg.inv(self.homography)
 
+        # Unpack scalar homography coefficients for low-latency inner-loop projection.
+        self._h00 = float(self.homography[0, 0])
+        self._h01 = float(self.homography[0, 1])
+        self._h02 = float(self.homography[0, 2])
+        self._h10 = float(self.homography[1, 0])
+        self._h11 = float(self.homography[1, 1])
+        self._h12 = float(self.homography[1, 2])
+        self._h20 = float(self.homography[2, 0])
+        self._h21 = float(self.homography[2, 1])
+        self._h22 = float(self.homography[2, 2])
+
         # Conservative projection bounds to reject horizon/vanishing-line blow-ups.
         self._max_x = max(config.width_m * 8.0, 80.0)
-        self._max_y = max(config.length_m * 8.0, 220.0)
-        self._min_y = -max(config.length_m * 5.0, 140.0)
+        self._max_y = max(config.length_m * 8.0, 400.0)
+        self._min_y = -max(config.length_m * 5.0, 250.0)
 
-        # Restrict speed projections to the well-conditioned depth span of the quad
-        # (above the far edge homography errors blow up; at the bottom frame border y2 clamps).
+        # Lateral bounds for the calibrated carriageway corridor (calibrated lanes + adjacent
+        # right shoulder margin, strictly excluding opposite-direction lanes left of P1-P4).
+        self._corridor_min_x = 0.0
+        self._corridor_max_x = config.width_m + 3.8
+
+        # Restrict speed projections to the well-conditioned depth span of the quad.
         top_edge_y = min(config.points[0][1], config.points[1][1])
         bottom_edge_y = max(config.points[2][1], config.points[3][1])
         self._min_reliable_img_y = top_edge_y
@@ -118,26 +155,41 @@ class PerspectiveCalibrator:
         """Expected travel direction unit vector in ground-plane metres."""
         return (0.0, 1.0) if self.config.dominant_direction == "forward" else (0.0, -1.0)
 
-    def project_point(self, x: float, y: float, *, strict_region: bool = False) -> Optional[Tuple[float, float]]:
+    def _in_corridor(self, wx: float) -> bool:
+        if not self.config.corridor_only:
+            return True
+        return self._corridor_min_x <= wx <= self._corridor_max_x
+
+    def project_point(
+        self,
+        x: float,
+        y: float,
+        *,
+        strict_region: bool = False,
+        enforce_corridor: bool = False,
+    ) -> Optional[Tuple[float, float]]:
         """Map an image pixel coordinate ``(x, y)`` to ground-plane metres ``(wx, wy)``.
 
         Returns ``None`` if the point lies near/above the vanishing line where the
-        homography becomes numerically ill-conditioned.
+        homography becomes numerically ill-conditioned, or outside the calibrated
+        carriageway corridor when ``enforce_corridor=True``.
         """
         if strict_region and (y < self._min_reliable_img_y or y > self._max_reliable_img_y):
             return None
 
-        vec = np.array([x, y, 1.0], dtype=np.float64)
-        projected = self.homography @ vec
-        w = float(projected[2])
+        w = self._h20 * x + self._h21 * y + self._h22
         if w <= 1e-3:
             return None
 
-        wx = float(projected[0] / w)
-        wy = float(projected[1] / w)
-        if not np.isfinite(wx) or not np.isfinite(wy):
+        inv_w = 1.0 / w
+        wx = (self._h00 * x + self._h01 * y + self._h02) * inv_w
+        wy = (self._h10 * x + self._h11 * y + self._h12) * inv_w
+
+        if not (math.isfinite(wx) and math.isfinite(wy)):
             return None
         if abs(wx) > self._max_x or wy > self._max_y or wy < self._min_y:
+            return None
+        if enforce_corridor and not self._in_corridor(wx):
             return None
         return (wx, wy)
 
@@ -147,9 +199,9 @@ class PerspectiveCalibrator:
         *,
         window_seconds: float = 0.60,
         min_dt: float = 0.32,
-        max_plausible_kmh: float = 180.0,
+        max_plausible_kmh: float = 200.0,
     ) -> Dict[int, Dict[str, Any]]:
-        """Estimate per-frame speeds (km/h) and net travel vectors for all tracks.
+        """Estimate per-frame speeds (km/h) and net travel vectors for tracks.
 
         Uses the bottom-center of each bounding box as the road-plane contact
         point. Speed is estimated as Euclidean displacement in metres divided by
@@ -158,119 +210,121 @@ class PerspectiveCalibrator:
         """
         results: Dict[int, Dict[str, Any]] = {}
         dom_x, dom_y = self.dominant_unit_vector
+        enforce_corridor = self.config.corridor_only
+        hypot = math.hypot
 
         for track_id, obs in tracks.items():
-            world_pts: List[Optional[Tuple[float, float]]] = []
-            timestamps: List[float] = []
-            frame_indices: List[int] = []
-            box_heights: List[float] = []
+            n = len(obs)
+            world_pts: List[Optional[Tuple[float, float]]] = [None] * n
+            corridor_world: List[Tuple[int, float, Tuple[float, float]]] = []
+            timestamps: List[float] = [0.0] * n
+            frame_indices: List[int] = [0] * n
+            box_heights: List[float] = [1.0] * n
 
-            for item in obs:
+            for i, item in enumerate(obs):
                 x1, y1, x2, y2 = item["bbox"]
                 gx = 0.5 * (x1 + x2)
                 gy = float(y2)
-                world_pts.append(self.project_point(gx, gy, strict_region=True))
-                timestamps.append(float(item["timestamp"]))
-                frame_indices.append(int(item["frame_idx"]))
-                box_heights.append(max(float(y2 - y1), 1.0))
+                ts = float(item["timestamp"])
+                fidx = int(item["frame_idx"])
+                timestamps[i] = ts
+                frame_indices[i] = fidx
+                h = float(y2 - y1)
+                box_heights[i] = h if h > 1.0 else 1.0
 
-            raw_speeds: List[Optional[float]] = [None] * len(obs)
+                p_any = self.project_point(
+                    gx,
+                    gy,
+                    strict_region=enforce_corridor,
+                    enforce_corridor=enforce_corridor,
+                )
+                if p_any is not None:
+                    corridor_world.append((fidx, ts, p_any))
+                    if self._min_reliable_img_y <= gy <= self._max_reliable_img_y:
+                        world_pts[i] = p_any
 
-            for i in range(len(obs)):
+            raw_speeds: List[Optional[float]] = [None] * n
+            max_dt = window_seconds * 1.6
+
+            for i in range(n):
                 p_cur = world_pts[i]
                 if p_cur is None:
                     continue
                 t_cur = timestamps[i]
                 h_cur = box_heights[i]
 
-                best_j: Optional[int] = None
-                best_diff = float("inf")
+                best_j = -1
+                best_diff = 1e9
                 for j in range(i - 1, -1, -1):
                     dt = t_cur - timestamps[j]
                     if dt < min_dt:
                         continue
+                    if dt > max_dt:
+                        break
                     if world_pts[j] is None:
                         continue
-                    # Reject sudden box-height expansion caused by un-occluding from behind another vehicle.
                     h_prev = box_heights[j]
-                    rel_h_change = abs(h_cur - h_prev) / max(h_prev, 1.0)
-                    if rel_h_change > 0.35:
+                    if abs(h_cur - h_prev) > 0.35 * h_prev:
                         continue
                     diff = abs(dt - window_seconds)
                     if diff < best_diff:
                         best_diff = diff
                         best_j = j
-                    if dt > window_seconds * 1.6:
-                        break
 
-                if best_j is None:
+                if best_j < 0:
                     continue
 
                 p_prev = world_pts[best_j]
                 assert p_prev is not None
                 dt = t_cur - timestamps[best_j]
-                dx = p_cur[0] - p_prev[0]
-                dy = p_cur[1] - p_prev[1]
-                dist_m = float(np.hypot(dx, dy))
+                dist_m = hypot(p_cur[0] - p_prev[0], p_cur[1] - p_prev[1])
                 speed_kmh = (dist_m / dt) * 3.6
-
                 if 0.0 <= speed_kmh <= max_plausible_kmh:
                     raw_speeds[i] = speed_kmh
 
             # Rolling median smoothing requiring >= 5 valid samples in neighborhood.
             smoothed_by_frame: Dict[int, Optional[float]] = {}
             valid_speeds: List[float] = []
-            for i, fidx in enumerate(frame_indices):
-                lo = max(0, i - 5)
-                hi = min(len(raw_speeds), i + 4)
+            for i in range(n):
+                lo = i - 5 if i > 5 else 0
+                hi = i + 4 if i + 4 < n else n
                 neighborhood = [s for s in raw_speeds[lo:hi] if s is not None]
                 if len(neighborhood) >= 5:
-                    med = round(float(np.median(neighborhood)), 1)
-                    smoothed_by_frame[fidx] = med
+                    med = round(_fast_median(neighborhood), 1)
+                    smoothed_by_frame[frame_indices[i]] = med
                     valid_speeds.append(med)
                 else:
-                    smoothed_by_frame[fidx] = None
+                    smoothed_by_frame[frame_indices[i]] = None
 
-            # Compute net travel direction in ground-plane metres across the track.
-            # Use image-space fallback only when projecting inside the non-strict plane
-            # so opposite-carriageway vehicles with valid ground projection are handled cleanly.
-            all_world: List[Tuple[int, float, Tuple[float, float]]] = []
-            for item in obs:
-                x1, y1, x2, y2 = item["bbox"]
-                p = self.project_point(0.5 * (x1 + x2), float(y2), strict_region=False)
-                if p is not None:
-                    all_world.append((int(item["frame_idx"]), float(item["timestamp"]), p))
-
+            # Net travel direction strictly within the calibrated carriageway corridor.
             direction_alignment: Optional[float] = None
             net_displacement_m = 0.0
             first_moving_frame: Optional[int] = None
             first_moving_ts: Optional[float] = None
 
-            if len(all_world) >= 6:
-                p_start = all_world[0][2]
-                p_end = all_world[-1][2]
+            if len(corridor_world) >= 6:
+                p_start = corridor_world[0][2]
+                p_end = corridor_world[-1][2]
                 dx = p_end[0] - p_start[0]
                 dy = p_end[1] - p_start[1]
-                net_displacement_m = float(np.hypot(dx, dy))
-                if net_displacement_m >= 1.5:
+                net_displacement_m = hypot(dx, dy)
+                if net_displacement_m >= 2.0:
                     direction_alignment = (dx * dom_x + dy * dom_y) / net_displacement_m
-                    # Find earliest frame where sustained movement (>= 1.5m) is established.
-                    for fidx_w, ts_w, pt_w in all_world[5:]:
-                        ddx = pt_w[0] - p_start[0]
-                        ddy = pt_w[1] - p_start[1]
-                        if float(np.hypot(ddx, ddy)) >= 1.5:
+                    for fidx_w, ts_w, pt_w in corridor_world[5:]:
+                        if hypot(pt_w[0] - p_start[0], pt_w[1] - p_start[1]) >= 2.0:
                             first_moving_frame = fidx_w
                             first_moving_ts = ts_w
                             break
 
             results[track_id] = {
                 "frame_speeds": smoothed_by_frame,
-                "median_speed_kmh": round(float(np.median(valid_speeds)), 1) if valid_speeds else None,
-                "max_speed_kmh": round(float(max(valid_speeds)), 1) if valid_speeds else None,
+                "median_speed_kmh": round(_fast_median(valid_speeds), 1) if valid_speeds else None,
+                "max_speed_kmh": round(max(valid_speeds), 1) if valid_speeds else None,
                 "direction_alignment": round(direction_alignment, 3) if direction_alignment is not None else None,
                 "net_displacement_m": round(net_displacement_m, 2),
                 "first_moving_frame": first_moving_frame,
                 "first_moving_timestamp": first_moving_ts,
+                "in_calibrated_corridor": len(corridor_world) >= 6,
                 "is_estimated": True,
             }
 
@@ -288,16 +342,23 @@ def homography_summary(config: Optional[CalibrationConfig]) -> Dict[str, Any]:
             "width_m": None,
             "length_m": None,
             "dominant_direction": "forward",
+            "corridor_only": True,
         }
+    scope_text = (
+        "Scoped to calibrated carriageway (opposite carriageway excluded)."
+        if config.corridor_only
+        else "Applied across full camera frame."
+    )
     return {
         "enabled": True,
         "status": "calibrated",
         "reason": (
             f"4-point ground-plane homography active ({config.width_m:g}m × {config.length_m:g}m). "
-            "All speed readouts are geometric estimates."
+            f"{scope_text} All speed readouts are geometric estimates."
         ),
         "points": [[round(p[0], 2), round(p[1], 2)] for p in config.points],
         "width_m": config.width_m,
         "length_m": config.length_m,
         "dominant_direction": config.dominant_direction,
+        "corridor_only": config.corridor_only,
     }
