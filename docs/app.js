@@ -1,27 +1,30 @@
-/* RoadVision Client-Side Interactive Canvas Viewer
- * Renders precomputed YOLOv8n + ByteTrack detections on <canvas> via requestAnimationFrame,
- * with live JS counting-line dragging and live alert recomputation matching Python identically.
+/* RoadVision Client-Side Canvas & Interaction Controller
+ * Uses docs/analytics.js (verified identical to Python) with zero network calls.
+ * Interaction polish:
+ * - Dragging counting line endpoints displays the live total & split count in place.
+ * - Hovering any alert highlights its vehicle track directly on the video canvas.
  */
 (() => {
   "use strict";
 
   const Analytics = window.RoadVisionAnalytics;
 
-  // Clear visual hierarchy matching the user brief:
-  // - Trails: cyan (#38bdf8)
-  // - Counting line: amber (#f59e0b) with visible "COUNT LINE" label
-  // - Restricted zone: red (#f43f5e)
-  const TRAIL_COLOR = "#38bdf8";
-  const LINE_COLOR = "#f59e0b";
-  const LINE_BRIGHT = "#fbbf24";
-  const ZONE_COLOR = "#f43f5e";
+  // Restrained, purposeful colour palette:
+  // - Single UI accent (warm amber): counting line & active highlights
+  // - Semantic: muted red for restricted zone & critical alerts, muted amber for speed warning
+  // - Muted (non-neon) class colours for boxes and subtle cyan trails
+  const ACCENT_LINE = "#e5a03b";
+  const ACCENT_BRIGHT = "#f2b85c";
+  const ZONE_RED = "#d9535f";
+  const WARN_AMBER = "#d89a38";
+  const TRAIL_COLOR = "rgba(122, 174, 201, 0.52)";
 
   const CLASS_COLORS = {
-    car: "#38bdf8",
-    truck: "#fb923c",
-    bus: "#2dd4bf",
-    motorcycle: "#34d399",
-    person: "#a3e635",
+    car: "#7aaec9",
+    truck: "#c9986b",
+    bus: "#6fb3a8",
+    motorcycle: "#7ab896",
+    person: "#a3b86c",
   };
 
   const dom = {
@@ -31,9 +34,8 @@
     scrubber: document.getElementById("video-scrubber"),
     timelineMarkers: document.getElementById("timeline-markers"),
     timeReadout: document.getElementById("time-readout"),
+    headerTech: document.getElementById("header-tech"),
 
-    pillTracks: document.getElementById("pill-tracks"),
-    pillEngine: document.getElementById("pill-engine"),
     errorBanner: document.getElementById("error-banner"),
     errorBannerText: document.getElementById("error-banner-text"),
 
@@ -49,22 +51,25 @@
     btnStepFwd: document.getElementById("btn-step-fwd"),
     selectRate: document.getElementById("select-rate"),
 
+    kpiTotalClip: document.getElementById("kpi-total-clip"),
+    kpiTotalLiveLabel: document.getElementById("kpi-total-live-label"),
     kpiAbLive: document.getElementById("kpi-ab-live"),
     kpiAbClip: document.getElementById("kpi-ab-clip"),
     kpiBaLive: document.getElementById("kpi-ba-live"),
     kpiBaClip: document.getElementById("kpi-ba-clip"),
-    kpiTotalLive: document.getElementById("kpi-total-live"),
-    kpiTotalClip: document.getElementById("kpi-total-clip"),
     classTableBody: document.getElementById("class-table-body"),
 
     speedActiveMedian: document.getElementById("speed-active-median"),
     speedActivePeak: document.getElementById("speed-active-peak"),
     speedClipMedian: document.getElementById("speed-clip-median"),
     speedClipPeak: document.getElementById("speed-clip-peak"),
+    calWidth: document.getElementById("cal-width"),
+    calLength: document.getElementById("cal-length"),
+    calDirection: document.getElementById("cal-direction"),
     trackInspector: document.getElementById("track-inspector"),
 
     alertsProgressCount: document.getElementById("alerts-progress-count"),
-    rulePills: Array.from(document.querySelectorAll(".rule-pill")),
+    ruleTabs: Array.from(document.querySelectorAll(".rule-tab")),
     inputSpeedLimit: document.getElementById("input-speed-limit"),
     inputExcessiveSpeed: document.getElementById("input-excessive-speed"),
     inputMinDuration: document.getElementById("input-min-duration"),
@@ -76,7 +81,7 @@
 
   const state = {
     scene: null,
-    trails: new Map(), // track_id -> Array<{ f, x, y }>
+    trails: new Map(),
     clipSpeedSummary: { median: null, peak: null },
 
     countingLine: { p1: [15, 265], p2: [945, 452] },
@@ -99,13 +104,12 @@
     alertFilter: "all",
     selectedAlertId: null,
     inspectedTrackId: null,
+    hoveredAlertTrackId: null,
     spotlightTrackId: null,
     spotlightUntilMs: 0,
 
-    // Dragging state for counting line endpoints
-    dragIndex: null, // 0 for p1 (A), 1 for p2 (B)
+    dragIndex: null,
     hoverIndex: null,
-
     lastRenderedFrame: -1,
     dirtyOverlay: true,
   };
@@ -173,44 +177,39 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  // ---- Live Client-Side Recompute ----
+  function isLineMoved() {
+    return (
+      Math.hypot(
+        state.countingLine.p1[0] - state.defaultLine.p1[0],
+        state.countingLine.p1[1] - state.defaultLine.p1[1]
+      ) >= 0.5 ||
+      Math.hypot(
+        state.countingLine.p2[0] - state.defaultLine.p2[0],
+        state.countingLine.p2[1] - state.defaultLine.p2[1]
+      ) >= 0.5
+    );
+  }
+
+  // ---- Live Client-Side Analytics (exact Python parity) ----
   function recomputeCounts() {
     if (!state.scene) return;
-    const t0 = performance.now();
     state.counts = Analytics.countLineCrossings(
       state.scene.tracks,
       state.countingLine,
       state.scene.classes
     );
-    const ms = (performance.now() - t0).toFixed(1);
-    dom.pillEngine.textContent = `Client-Side JS: ${ms} ms`;
-
-    const isDefault =
-      Math.hypot(
-        state.countingLine.p1[0] - state.defaultLine.p1[0],
-        state.countingLine.p1[1] - state.defaultLine.p1[1]
-      ) < 0.5 &&
-      Math.hypot(
-        state.countingLine.p2[0] - state.defaultLine.p2[0],
-        state.countingLine.p2[1] - state.defaultLine.p2[1]
-      ) < 0.5;
-    dom.btnResetLine.hidden = isDefault;
-
+    dom.btnResetLine.hidden = !isLineMoved();
     renderCountsUI(currentFrameIdx());
     state.dirtyOverlay = true;
   }
 
   function recomputeAlerts() {
     if (!state.scene) return;
-    const t0 = performance.now();
     state.alertsResult = Analytics.evaluateAlerts(
       state.scene.tracks,
       state.scene.kinematics,
       state.alertConfig
     );
-    const ms = (performance.now() - t0).toFixed(1);
-    dom.pillEngine.textContent = `Client-Side JS: ${ms} ms`;
-
     renderTimelineMarkers();
     renderAlertsUI(currentFrameIdx());
     state.dirtyOverlay = true;
@@ -238,24 +237,24 @@
       }
     }
 
+    dom.kpiTotalClip.textContent = String(totals.total);
+    dom.kpiTotalLiveLabel.textContent = `${liveAB + liveBA} so far`;
     dom.kpiAbLive.textContent = String(liveAB);
-    dom.kpiAbClip.textContent = `/ ${totals["A->B"]}`;
+    dom.kpiAbClip.textContent = String(totals["A->B"]);
     dom.kpiBaLive.textContent = String(liveBA);
-    dom.kpiBaClip.textContent = `/ ${totals["B->A"]}`;
-    dom.kpiTotalLive.textContent = String(liveAB + liveBA);
-    dom.kpiTotalClip.textContent = `/ ${totals.total}`;
+    dom.kpiBaClip.textContent = String(totals["B->A"]);
 
     dom.classTableBody.innerHTML = state.scene.classes
       .map((cls) => {
         const live = liveByClass[cls];
         const clip = totals.by_class[cls] || { "A->B": 0, "B->A": 0, total: 0 };
-        const color = CLASS_COLORS[cls] || "#cbd5e1";
+        const zeroCls = clip.total === 0 ? "is-zero" : "";
         return `
-          <tr>
-            <td><span class="swatch" style="background:${color}"></span>${cls}</td>
+          <tr class="${zeroCls}">
+            <td>${cls}</td>
             <td class="num">${live["A->B"]}</td>
             <td class="num">${live["B->A"]}</td>
-            <td class="num">${live.total} <span class="kpi-clip">/ ${clip.total}</span></td>
+            <td class="num">${clip.total}</td>
           </tr>`;
       })
       .join("");
@@ -268,28 +267,31 @@
       const vals = Array.from(fMap.values()).sort((a, b) => a - b);
       const med = vals[Math.floor(vals.length / 2)];
       const peak = vals[vals.length - 1];
-      dom.speedActiveMedian.textContent = `~${med.toFixed(1)} km/h est.`;
-      dom.speedActivePeak.textContent = `~${peak.toFixed(1)} km/h est.`;
+      dom.speedActiveMedian.textContent = `${med.toFixed(1)} km/h`;
+      dom.speedActivePeak.textContent = `${peak.toFixed(1)} km/h`;
     } else {
-      dom.speedActiveMedian.textContent = "No vehicle in quad";
-      dom.speedActivePeak.textContent = "--";
+      dom.speedActiveMedian.textContent = "—";
+      dom.speedActivePeak.textContent = "—";
     }
 
     if (state.clipSpeedSummary.median !== null) {
-      dom.speedClipMedian.textContent = `~${state.clipSpeedSummary.median.toFixed(1)} km/h est.`;
-      dom.speedClipPeak.textContent = `~${state.clipSpeedSummary.peak.toFixed(1)} km/h est.`;
+      dom.speedClipMedian.textContent = `${state.clipSpeedSummary.median.toFixed(1)} km/h`;
+      dom.speedClipPeak.textContent = `${state.clipSpeedSummary.peak.toFixed(1)} km/h`;
     }
 
-    if (state.inspectedTrackId !== null) {
-      const k = state.scene.kinematics.get(state.inspectedTrackId);
-      const obs = state.scene.tracks.get(state.inspectedTrackId);
+    const activeTid = state.hoveredAlertTrackId !== null ? state.hoveredAlertTrackId : state.inspectedTrackId;
+    if (activeTid !== null) {
+      const k = state.scene.kinematics.get(activeTid);
+      const obs = state.scene.tracks.get(activeTid);
       if (k && obs && obs.length) {
         const cls = obs[0].class_name;
-        const medTxt = k.median_speed_kmh !== null ? `${k.median_speed_kmh.toFixed(1)} km/h` : "N/A";
-        const maxTxt = k.max_speed_kmh !== null ? `${k.max_speed_kmh.toFixed(1)} km/h` : "N/A";
-        dom.trackInspector.textContent = `Track #${state.inspectedTrackId} (${cls}) · Median ${medTxt} · Max ${maxTxt} (est.)`;
+        const medTxt = k.median_speed_kmh !== null ? `${k.median_speed_kmh.toFixed(1)} km/h` : "unavailable";
+        const maxTxt = k.max_speed_kmh !== null ? `${k.max_speed_kmh.toFixed(1)} km/h` : "unavailable";
+        dom.trackInspector.innerHTML = `<strong>Track #${activeTid}</strong> (${cls}) &middot; median ${medTxt} &middot; max ${maxTxt}`;
         dom.trackInspector.hidden = false;
       }
+    } else {
+      dom.trackInspector.hidden = true;
     }
   }
 
@@ -308,11 +310,11 @@
     if (!state.alertsResult) return;
     const { alerts, summary } = state.alertsResult;
 
-    let triggeredCount = 0;
+    let triggered = 0;
     for (let i = 0; i < alerts.length; i++) {
-      if (alerts[i].frame_idx <= fidx) triggeredCount++;
+      if (alerts[i].frame_idx <= fidx) triggered++;
     }
-    dom.alertsProgressCount.textContent = `${triggeredCount} / ${summary.total}`;
+    dom.alertsProgressCount.textContent = `${triggered} / ${summary.total}`;
 
     document.getElementById("rcount-all").textContent = String(summary.total);
     for (const r of ["speed_limit", "excessive_speed", "wrong_way", "restricted_zone"]) {
@@ -325,7 +327,7 @@
       : alerts.filter((a) => a.rule === state.alertFilter);
 
     if (!filtered.length) {
-      dom.alertList.innerHTML = `<div class="empty-state">No alerts match the current thresholds and filter.</div>`;
+      dom.alertList.innerHTML = `<div class="empty-state">No alerts match the current thresholds.</div>`;
       return;
     }
 
@@ -335,12 +337,15 @@
         const clsState = a.frame_idx <= fidx ? "triggered" : "upcoming";
         const sel = a.id === state.selectedAlertId ? "selected" : "";
         return `
-          <button type="button" class="alert-item rule-${a.rule} ${clsState} ${sel}" data-alert-id="${a.id}" data-frame="${a.frame_idx}" data-track="${a.track_id}">
-            <div class="alert-row-top">
-              <span class="alert-type ${a.rule}">${a.rule_label}</span>
-              <span class="alert-time mono">${formatTime(a.timestamp)}</span>
+          <button type="button" class="alert-item ${clsState} ${sel}" data-alert-id="${a.id}" data-frame="${a.frame_idx}" data-track="${a.track_id}">
+            <div class="alert-top">
+              <span class="alert-rule-wrap">
+                <span class="state-dot ${a.rule}" aria-hidden="true"></span>
+                <span>${a.rule_label}</span>
+              </span>
+              <span class="alert-time tabular">${formatTime(a.timestamp)}</span>
             </div>
-            <div class="alert-row-meta mono">
+            <div class="alert-bottom tabular">
               <span>#${a.track_id} ${a.class_name}</span>
               <span>${valTxt}</span>
             </div>
@@ -349,9 +354,23 @@
       .join("");
   }
 
-  // ---- Canvas Drawing (mirrors demo/roadvision_demo.mp4) ----
+  // ---- Canvas Overlays ----
+  function drawRoundedRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
   function drawArrow(x1, y1, x2, y2, color, width) {
-    const head = 8;
+    const head = 7;
     const ang = Math.atan2(y2 - y1, x2 - x1);
     ctx.save();
     ctx.strokeStyle = color;
@@ -371,20 +390,6 @@
     ctx.restore();
   }
 
-  function drawRoundedRect(x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
-  }
-
   function renderCanvas(fidx) {
     resizeCanvas();
     const rect = getVideoRect();
@@ -397,19 +402,26 @@
     const alerts = state.alertsResult ? state.alertsResult.alerts : [];
     const crossingEvents = state.counts ? state.counts.events : [];
 
-    // Active alert highlights around current frame
-    const alertTracksNow = new Set();
-    const zoneSpotlight = new Set();
+    // Identify tracks with active warnings/critical alerts around current frame
+    const warnTracks = new Set();
+    const dangerTracks = new Set();
     for (let i = 0; i < alerts.length; i++) {
       const a = alerts[i];
-      if (Math.abs(a.frame_idx - fidx) <= 18) alertTracksNow.add(a.track_id);
-      if (a.rule === "restricted_zone" && fidx - a.frame_idx >= 0 && fidx - a.frame_idx <= 95) {
-        zoneSpotlight.add(a.track_id);
-      }
+      const windowFrames = a.rule === "restricted_zone" ? (fidx >= a.frame_idx && fidx <= a.frame_idx + 95) : Math.abs(a.frame_idx - fidx) <= 18;
+      if (!windowFrames) continue;
+      if (a.rule === "speed_limit") warnTracks.add(a.track_id);
+      else dangerTracks.add(a.track_id);
     }
-    const spotlightActive = state.spotlightTrackId !== null && performance.now() < state.spotlightUntilMs;
 
-    // 1. Subtle calibrated ground-plane reference quad (kept faint so amber COUNT LINE dominates)
+    const spotlightActive = state.spotlightTrackId !== null && performance.now() < state.spotlightUntilMs;
+    const highlightedTid =
+      state.hoveredAlertTrackId !== null
+        ? state.hoveredAlertTrackId
+        : spotlightActive
+        ? state.spotlightTrackId
+        : state.inspectedTrackId;
+
+    // 1. Subtle calibrated ground-plane outline (neutral low-contrast hairline)
     const cal = state.scene.defaults.calibration;
     if (cal && cal.enabled && cal.points && cal.points.length === 4) {
       const pts = cal.points.map(([x, y]) => videoToCanvas(x, y));
@@ -418,17 +430,15 @@
       ctx.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < 4; i++) ctx.lineTo(pts[i][0], pts[i][1]);
       ctx.closePath();
-      ctx.fillStyle = "rgba(226, 232, 240, 0.03)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 5]);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
     }
 
-    // 2. Restricted-zone polygon (RED)
+    // 2. Restricted-zone polygon (semantic muted red)
     const zonePts = state.alertConfig.restricted_polygon || [];
     if (dom.toggleZone.checked && zonePts.length >= 3) {
       const pts = zonePts.map(([x, y]) => videoToCanvas(x, y));
@@ -437,31 +447,33 @@
       ctx.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
       ctx.closePath();
-      ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
+      ctx.fillStyle = "rgba(217, 83, 95, 0.16)";
       ctx.fill();
-      ctx.strokeStyle = ZONE_COLOR;
-      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = "rgba(217, 83, 95, 0.85)";
+      ctx.lineWidth = 1.75;
       ctx.stroke();
 
       const zcx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
       const zcy = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-      ctx.font = "700 10.5px -apple-system, sans-serif";
+      ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
       const zLbl = "RESTRICTED ZONE";
       const zw = ctx.measureText(zLbl).width;
       drawRoundedRect(zcx - zw / 2 - 7, zcy - 10, zw + 14, 19, 4);
-      ctx.fillStyle = "rgba(136, 19, 55, 0.88)";
+      ctx.fillStyle = "rgba(17, 21, 28, 0.86)";
       ctx.fill();
-      ctx.fillStyle = "#ffe4e6";
+      ctx.strokeStyle = "rgba(217, 83, 95, 0.55)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#f2a5ad";
       ctx.fillText(zLbl, zcx - zw / 2, zcy + 3);
       ctx.restore();
     }
 
-    // 3. 22-frame Trails (CYAN — clearly distinct from amber COUNT LINE and red ZONE)
+    // 3. 22-frame Trails (muted cyan — clearly distinct from amber counting line)
     if (dom.toggleTrails.checked) {
       ctx.save();
       ctx.strokeStyle = TRAIL_COLOR;
-      ctx.globalAlpha = 0.62;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1.75;
       for (let i = 0; i < dets.length; i++) {
         const trail = state.trails.get(dets[i].track_id);
         if (!trail || trail.length < 2) continue;
@@ -484,52 +496,62 @@
       ctx.restore();
     }
 
-    // 4. Counting Line (AMBER with visible "COUNT LINE" label & draggable endpoints A / B)
+    // 4. Counting Line (single accent amber, visible COUNT LINE badge, live count pill in place while dragging)
     if (dom.toggleLine.checked) {
       const p1 = videoToCanvas(state.countingLine.p1[0], state.countingLine.p1[1]);
       const p2 = videoToCanvas(state.countingLine.p2[0], state.countingLine.p2[1]);
+      const isDragging = state.dragIndex !== null;
+
       ctx.save();
-
-      // Subtle dark halo behind line so amber pops even over bright headlights
+      // Subtle dark backing for legibility over bright headlights
       ctx.beginPath();
       ctx.moveTo(p1[0], p1[1]);
       ctx.lineTo(p2[0], p2[1]);
-      ctx.strokeStyle = "rgba(11, 15, 22, 0.65)";
-      ctx.lineWidth = 6.5;
+      ctx.strokeStyle = "rgba(10, 12, 16, 0.65)";
+      ctx.lineWidth = 6;
       ctx.stroke();
 
       ctx.beginPath();
       ctx.moveTo(p1[0], p1[1]);
       ctx.lineTo(p2[0], p2[1]);
-      ctx.strokeStyle = LINE_COLOR;
-      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = isDragging ? ACCENT_BRIGHT : ACCENT_LINE;
+      ctx.lineWidth = 3;
       ctx.stroke();
 
-      // Normal vector & "COUNT LINE" badge
       const dx = p2[0] - p1[0];
       const dy = p2[1] - p1[1];
       const len = Math.hypot(dx, dy) || 1;
       const nx = -dy / len;
       const ny = dx / len;
 
-      const lx = p1[0] + dx * 0.66 - nx * 19;
-      const ly = p1[1] + dy * 0.66 - ny * 19;
-      ctx.font = "700 11.5px -apple-system, sans-serif";
-      const clText = "COUNT LINE";
-      const clW = ctx.measureText(clText).width;
-      drawRoundedRect(lx - clW / 2 - 8, ly - 10, clW + 16, 20, 4);
-      ctx.fillStyle = "rgba(11, 15, 22, 0.94)";
-      ctx.fill();
-      ctx.strokeStyle = LINE_BRIGHT;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-      ctx.fillStyle = LINE_BRIGHT;
-      ctx.fillText(clText, lx - clW / 2, ly + 4);
+      // In-place COUNT LINE badge (expands seamlessly to show live count while dragging!)
+      const anchorFrac = isDragging ? 0.5 : 0.66;
+      const lx = clamp(p1[0] + dx * anchorFrac - nx * 22, rect.ox + 90, rect.ox + rect.rw - 90);
+      const ly = clamp(p1[1] + dy * anchorFrac - ny * 22, rect.oy + 24, rect.oy + rect.rh - 24);
 
-      // Direction arrow A -> B at midpoint
+      const totals = state.counts ? state.counts.totals : null;
+      const badgeText = isDragging && totals
+        ? `COUNT LINE · ${totals.total} (${totals["A->B"]} A→B · ${totals["B->A"]} B→A)`
+        : isLineMoved() && totals
+        ? `COUNT LINE · ${totals.total}`
+        : "COUNT LINE";
+
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      const bw = ctx.measureText(badgeText).width;
+      const bh = 22;
+      drawRoundedRect(lx - bw / 2 - 10, ly - bh / 2, bw + 20, bh, 5);
+      ctx.fillStyle = "rgba(17, 21, 28, 0.94)";
+      ctx.fill();
+      ctx.strokeStyle = ACCENT_LINE;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = ACCENT_BRIGHT;
+      ctx.fillText(badgeText, lx - bw / 2, ly + 4);
+
+      // Subtle A -> B direction indicator at midpoint
       const mx = (p1[0] + p2[0]) * 0.5;
       const my = (p1[1] + p2[1]) * 0.5;
-      drawArrow(mx - nx * 9, my - ny * 9, mx + nx * 12, my + ny * 12, LINE_BRIGHT, 2);
+      drawArrow(mx - nx * 8, my - ny * 8, mx + nx * 11, my + ny * 11, ACCENT_BRIGHT, 1.8);
 
       // Crossing ripples
       for (let i = 0; i < crossingEvents.length; i++) {
@@ -537,16 +559,16 @@
         const age = fidx - ev.frame_idx;
         if (age >= 0 && age <= 10) {
           const [ex, ey] = videoToCanvas(ev.point[0], ev.point[1]);
-          const rad = 7 + age * 2.2;
+          const rad = 7 + age * 2;
           ctx.beginPath();
           ctx.arc(ex, ey, rad, 0, Math.PI * 2);
-          ctx.strokeStyle = `rgba(251, 191, 36, ${(1 - age / 11).toFixed(2)})`;
-          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = `rgba(229, 160, 59, ${(1 - age / 11).toFixed(2)})`;
+          ctx.lineWidth = 2;
           ctx.stroke();
         }
       }
 
-      // Draggable endpoint handles A and B
+      // Draggable endpoints A & B
       const handles = [
         { pos: p1, tag: "A", idx: 0 },
         { pos: p2, tag: "B", idx: 1 },
@@ -556,55 +578,60 @@
         const r = hot ? 10 : 8;
         ctx.beginPath();
         ctx.arc(h.pos[0], h.pos[1], r, 0, Math.PI * 2);
-        ctx.fillStyle = hot ? "#fde68a" : LINE_BRIGHT;
+        ctx.fillStyle = hot ? "#f7ce86" : ACCENT_LINE;
         ctx.fill();
-        ctx.lineWidth = 2.2;
-        ctx.strokeStyle = "#0b0f16";
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#0a0c10";
         ctx.stroke();
 
-        ctx.font = "700 10px ui-monospace, monospace";
-        ctx.fillStyle = "#0b0f16";
+        ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillStyle = "#0a0c10";
         const tw = ctx.measureText(h.tag).width;
         ctx.fillText(h.tag, h.pos[0] - tw / 2, h.pos[1] + 3.5);
       }
       ctx.restore();
     }
 
-    // 5. Vehicle Boxes & Track ID Labels
+    // 5. Vehicle boxes & ID labels (muted class colours; highlighted track pops cleanly on alert hover)
     const showBoxes = dom.toggleBoxes.checked;
     const showIds = dom.toggleIds.checked;
 
     if (showBoxes || showIds) {
-      for (let i = 0; i < dets.length; i++) {
-        const det = dets[i];
+      // Draw non-highlighted tracks first, highlighted track last on top
+      const ordered = dets.slice().sort((a, b) => {
+        const ah = a.track_id === highlightedTid ? 1 : 0;
+        const bh = b.track_id === highlightedTid ? 1 : 0;
+        return ah - bh;
+      });
+
+      for (let i = 0; i < ordered.length; i++) {
+        const det = ordered[i];
         const [vx1, vy1, vx2, vy2] = det.bbox;
         const [cx1, cy1] = videoToCanvas(vx1, vy1);
         const [cx2, cy2] = videoToCanvas(vx2, vy2);
 
-        const isSpotlight =
-          (spotlightActive && state.spotlightTrackId === det.track_id) ||
-          state.inspectedTrackId === det.track_id;
-        const isZoneHit = zoneSpotlight.has(det.track_id);
-        const hasAlert = alertTracksNow.has(det.track_id);
-        const baseColor = CLASS_COLORS[det.class_name] || TRAIL_COLOR;
-        const boxColor = isSpotlight || isZoneHit ? "#fde047" : hasAlert ? "#ef4444" : baseColor;
+        const isHighlighted = det.track_id === highlightedTid;
+        const isDanger = dangerTracks.has(det.track_id);
+        const isWarn = warnTracks.has(det.track_id);
+        const baseColor = CLASS_COLORS[det.class_name] || "#7aaec9";
+        const boxColor = isHighlighted
+          ? ACCENT_BRIGHT
+          : isDanger
+          ? ZONE_RED
+          : isWarn
+          ? WARN_AMBER
+          : baseColor;
 
         ctx.save();
         if (showBoxes) {
           ctx.strokeStyle = boxColor;
-          ctx.lineWidth = isSpotlight || isZoneHit ? 3 : 2;
+          ctx.lineWidth = isHighlighted ? 3 : 1.75;
           ctx.strokeRect(cx1, cy1, cx2 - cx1, cy2 - cy1);
 
-          if (isSpotlight || isZoneHit) {
-            ctx.fillStyle = "rgba(253, 224, 71, 0.14)";
+          if (isHighlighted) {
+            ctx.fillStyle = "rgba(229, 160, 59, 0.14)";
             ctx.fillRect(cx1, cy1, cx2 - cx1, cy2 - cy1);
           }
-
-          const [ccx, ccy] = videoToCanvas(det.centroid[0], det.centroid[1]);
-          ctx.beginPath();
-          ctx.arc(ccx, ccy, 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = boxColor;
-          ctx.fill();
         }
 
         if (showIds) {
@@ -613,55 +640,42 @@
           if (typeof spd === "number") {
             label += ` · ~${Math.round(spd)} km/h est.`;
           }
-          ctx.font = "600 10.5px ui-monospace, monospace";
+          ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
           const tw = ctx.measureText(label).width;
           const lh = 16;
-          const lx = Math.max(rect.ox + 2, cx1);
-          const ly = Math.max(rect.oy + lh, cy1);
+          const lx = clamp(cx1, rect.ox + 8, rect.ox + rect.rw - tw - 16);
+          const ly = Math.max(rect.oy + lh + 8, cy1);
 
-          ctx.fillStyle = isSpotlight || isZoneHit
-            ? "rgba(161, 98, 7, 0.94)"
-            : hasAlert
-            ? "rgba(153, 27, 27, 0.90)"
-            : "rgba(11, 15, 22, 0.84)";
-          ctx.fillRect(lx, ly - lh, tw + 8, lh);
-          ctx.fillStyle = "#f8fafc";
+          ctx.fillStyle = isHighlighted
+            ? "rgba(229, 160, 59, 0.95)"
+            : isDanger
+            ? "rgba(120, 32, 42, 0.88)"
+            : "rgba(10, 12, 16, 0.80)";
+          drawRoundedRect(lx, ly - lh, tw + 8, lh, 3);
+          ctx.fill();
+          ctx.fillStyle = isHighlighted ? "#0a0c10" : "#eef2f7";
           ctx.fillText(label, lx + 4, ly - 4);
         }
         ctx.restore();
       }
     }
 
-    // 6. Top-left HUD chips mirroring demo/roadvision_demo.mp4
+    // 6. Quiet inset frame counter (generous 14px inset so nothing touches video edges)
     const fps = state.scene.video.fps || 25;
-    const dur = state.scene.video.duration_s || 0;
     const ts = fidx / fps;
-    const chips = [
-      `Frame ${String(fidx + 1).padStart(3, "0")} / ${state.scene.frames.length} (${formatTime(ts)} / ${formatTime(dur)})`,
-      `${dets.length} tracked`,
-      "Speed: Estimated (7.3m × 144m)",
-    ];
+    const hudText = `Frame ${fidx + 1} / ${state.scene.frames.length} · ${formatTime(ts)} · ${dets.length} tracked`;
     ctx.save();
-    ctx.font = "600 11px ui-monospace, monospace";
-    let hx = rect.ox + 10;
-    const hy = rect.oy + 10;
-    for (const chip of chips) {
-      const tw = ctx.measureText(chip).width;
-      if (hx + tw + 16 > rect.ox + rect.rw - 6) break;
-      drawRoundedRect(hx, hy, tw + 14, 21, 5);
-      ctx.fillStyle = "rgba(11, 15, 22, 0.80)";
-      ctx.fill();
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.18)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = "#e2e8f0";
-      ctx.fillText(chip, hx + 7, hy + 14);
-      hx += tw + 20;
-    }
+    ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+    const hw = ctx.measureText(hudText).width;
+    drawRoundedRect(rect.ox + 14, rect.oy + 14, hw + 16, 24, 6);
+    ctx.fillStyle = "rgba(10, 12, 16, 0.72)";
+    ctx.fill();
+    ctx.fillStyle = "#d5dbe6";
+    ctx.fillText(hudText, rect.ox + 22, rect.oy + 30);
     ctx.restore();
   }
 
-  // ---- Pointer Dragging (Counting Line Endpoints A & B + Track Click Inspection) ----
+  // ---- Pointer Dragging (Counting Line A / B) & Track Click ----
   function getCanvasPos(ev) {
     const r = dom.canvas.getBoundingClientRect();
     return [ev.clientX - r.left, ev.clientY - r.top];
@@ -669,7 +683,7 @@
 
   function hitTestLineHandle(cx, cy) {
     if (!dom.toggleLine.checked) return null;
-    const HIT_R = 18;
+    const HIT_R = 22;
     const p1 = videoToCanvas(state.countingLine.p1[0], state.countingLine.p1[1]);
     const p2 = videoToCanvas(state.countingLine.p2[0], state.countingLine.p2[1]);
     const d1 = Math.hypot(cx - p1[0], cy - p1[1]);
@@ -684,7 +698,6 @@
     const frame = state.scene.frames[fidx];
     if (!frame) return null;
     const [vx, vy] = canvasToVideo(cx, cy);
-    // Prefer smallest enclosing box when boxes overlap
     let bestId = null;
     let bestArea = Infinity;
     for (const det of frame.detections) {
@@ -707,11 +720,11 @@
       state.dragIndex = hit;
       dom.canvas.classList.add("dragging");
       dom.canvas.setPointerCapture(ev.pointerId);
+      state.dirtyOverlay = true;
       ev.preventDefault();
       return;
     }
 
-    // Otherwise, clicking a vehicle inspects its exact median & max estimated speed
     const tid = hitTestTrackBox(cx, cy, currentFrameIdx());
     if (tid !== null) {
       state.inspectedTrackId = tid;
@@ -752,9 +765,11 @@
   dom.canvas.addEventListener("pointerup", endDrag);
   dom.canvas.addEventListener("pointercancel", endDrag);
 
-  // ---- Transport & Controls ----
+  // ---- Transport Controls ----
   function updatePlayButton() {
-    dom.btnPlayPause.textContent = dom.video.paused ? "Play" : "Pause";
+    const playing = !dom.video.paused;
+    dom.btnPlayPause.textContent = playing ? "Pause" : "Play";
+    dom.btnPlayPause.classList.toggle("is-playing", playing);
   }
 
   function seekToFrame(fidx) {
@@ -811,7 +826,6 @@
     renderAlertsUI(fidx);
   });
 
-  // Keyboard shortcuts
   window.addEventListener("keydown", (ev) => {
     if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
     if (ev.code === "Space") {
@@ -844,7 +858,7 @@
     recomputeCounts();
   });
 
-  // Alert rule threshold & duration inputs (live recompute)
+  // Editable thresholds & alert duration (live recompute)
   function applyAlertInputs() {
     const sl = parseFloat(dom.inputSpeedLimit.value);
     const ex = parseFloat(dom.inputExcessiveSpeed.value);
@@ -877,12 +891,32 @@
     recomputeAlerts();
   });
 
-  dom.rulePills.forEach((btn) => {
+  dom.ruleTabs.forEach((btn) => {
     btn.addEventListener("click", () => {
       state.alertFilter = btn.dataset.filter;
-      dom.rulePills.forEach((b) => b.classList.toggle("active", b === btn));
+      dom.ruleTabs.forEach((b) => b.classList.toggle("active", b === btn));
       renderAlertsUI(currentFrameIdx());
     });
+  });
+
+  // Hovering an alert highlights its track in the video; clicking seeks to that exact moment
+  dom.alertList.addEventListener("pointerover", (ev) => {
+    const btn = ev.target.closest(".alert-item");
+    if (!btn) return;
+    const tid = parseInt(btn.dataset.track, 10);
+    if (tid !== state.hoveredAlertTrackId) {
+      state.hoveredAlertTrackId = tid;
+      renderSpeedUI(currentFrameIdx());
+      state.dirtyOverlay = true;
+    }
+  });
+
+  dom.alertList.addEventListener("pointerleave", () => {
+    if (state.hoveredAlertTrackId !== null) {
+      state.hoveredAlertTrackId = null;
+      renderSpeedUI(currentFrameIdx());
+      state.dirtyOverlay = true;
+    }
   });
 
   dom.alertList.addEventListener("click", (ev) => {
@@ -899,16 +933,6 @@
     seekToFrame(fidx);
   });
 
-  // Auto-collapse lower sidebar panels on small mobile viewports for compact first paint
-  function applyMobilePanelDefaults() {
-    if (window.innerWidth <= 640) {
-      const panels = document.querySelectorAll(".sidebar details.panel-collapsible");
-      panels.forEach((p, idx) => {
-        if (idx > 0) p.removeAttribute("open");
-      });
-    }
-  }
-
   if (typeof ResizeObserver !== "undefined") {
     new ResizeObserver(() => {
       state.dirtyOverlay = true;
@@ -918,7 +942,7 @@
     state.dirtyOverlay = true;
   });
 
-  // ---- Main requestAnimationFrame Loop (never blocks UI) ----
+  // ---- Main requestAnimationFrame loop ----
   function tick() {
     if (state.scene) {
       const dur = dom.video.duration || state.scene.video.duration_s || 0;
@@ -946,9 +970,8 @@
     requestAnimationFrame(tick);
   }
 
-  // ---- Bootstrap from local precomputed bundle ----
+  // ---- Bootstrap ----
   async function init() {
-    applyMobilePanelDefaults();
     try {
       const resp = await fetch("./data/scene_data.json");
       if (!resp.ok) throw new Error(`Failed to load ./data/scene_data.json (HTTP ${resp.status})`);
@@ -956,7 +979,6 @@
       const scene = Analytics.unpackSceneData(bundle);
       state.scene = scene;
 
-      // Build 22-frame trail index once
       for (const frame of scene.frames) {
         for (const det of frame.detections) {
           let arr = state.trails.get(det.track_id);
@@ -970,7 +992,6 @@
 
       state.clipSpeedSummary = Analytics.computeClipSpeedSummary(scene.kinematics);
 
-      // Initialize line and alert config from Python defaults
       const defLine = scene.defaults.counting_line;
       state.defaultLine = { p1: [...defLine.p1], p2: [...defLine.p2] };
       state.countingLine = { p1: [...defLine.p1], p2: [...defLine.p2] };
@@ -993,43 +1014,61 @@
       dom.inputSpeedLimit.value = String(defAlerts.speed_limit_kmh);
       dom.inputExcessiveSpeed.value = String(defAlerts.excessive_speed_kmh);
       dom.inputMinDuration.value = (defAlerts.min_speed_frames / fps).toFixed(2);
-
-      dom.pillTracks.textContent = `${scene.pipeline.model} · ${scene.pipeline.unique_tracks} tracks`;
       dom.stage.style.aspectRatio = `${scene.video.width} / ${scene.video.height}`;
 
-      // Fetch the 3.1 MB local MP4 into a Blob URL so frame-accurate seeking works
-      // instantaneously even on simple static servers (like python3 -m http.server)
-      // that do not implement HTTP Range requests.
-      try {
-        const vResp = await fetch("./data/sample_traffic.mp4");
-        if (vResp.ok) {
-          const vBlob = await vResp.blob();
-          dom.video.src = URL.createObjectURL(vBlob);
-        } else {
-          dom.video.src = "./data/sample_traffic.mp4";
-        }
-      } catch (_) {
-        dom.video.src = "./data/sample_traffic.mp4";
+      // Populate visible ground-plane calibration readouts from precomputed Python defaults
+      const defCal = scene.defaults.calibration;
+      if (defCal && defCal.enabled) {
+        dom.calWidth.textContent = `${defCal.width_m} m`;
+        dom.calLength.textContent = `${defCal.length_m} m`;
+        dom.calDirection.textContent =
+          defCal.dominant_direction === "reverse" ? "Reverse" : "Forward";
       }
-      dom.video.load();
 
+      // Render dashboard counts, alerts, speeds, and canvas overlays immediately
+      // without waiting for the video file to download.
       recomputeCounts();
       recomputeAlerts();
       renderSpeedUI(0);
       renderCanvas(0);
-
-      // Expose read-only state hook for automated browser verification
-      window.__roadVisionState = () => ({
-        totals: state.counts ? state.counts.totals : null,
-        alertsSummary: state.alertsResult ? state.alertsResult.summary : null,
-        line: state.countingLine,
-        track104: state.scene.kinematics.get(104),
-      });
-
       requestAnimationFrame(tick);
+
+      // Stream video directly (GitHub Pages supports HTTP Range requests natively).
+      // On local static servers (localhost / 127.0.0.1 / file:) that may lack Range
+      // support, upgrade to a Blob URL asynchronously in the background without blocking.
+      const videoUrl = "./data/sample_traffic.mp4";
+      dom.video.src = videoUrl;
+      dom.video.load();
+
+      const host = window.location.hostname;
+      const isLocalHost =
+        window.location.protocol === "file:" ||
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "[::1]";
+      if (isLocalHost) {
+        fetch(videoUrl)
+          .then((r) => (r.ok ? r.blob() : null))
+          .then((blob) => {
+            if (!blob) return;
+            const prevTime = dom.video.currentTime || 0;
+            const wasPlaying = !dom.video.paused;
+            dom.video.src = URL.createObjectURL(blob);
+            dom.video.load();
+            dom.video.addEventListener(
+              "loadedmetadata",
+              () => {
+                if (prevTime > 0) dom.video.currentTime = prevTime;
+                if (wasPlaying) dom.video.play().catch(() => {});
+              },
+              { once: true }
+            );
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       showError(
-        `Unable to load precomputed scene data: ${err.message}. Serve docs/ over HTTP (e.g. python3 -m http.server 8080 -d docs).`
+        `Unable to load precomputed scene data: ${err.message}. Serve docs/ locally with: python3 -m http.server 8080 -d docs`
       );
     }
   }
