@@ -8,6 +8,8 @@ app_port: 7860
 pinned: false
 ---
 
+> **Live demo, no install:** <https://engadhamtamer.github.io/car-detection/> — the same app as a static page: detections are replayed from the committed YOLOv8 + ByteTrack cache, and the counting line, speeds and alerts are recomputed in your browser as you drag the line or change the limits.
+
 # RoadVision — Vehicle Detection, Tracking & Counting
 
 A production-quality, offline-first fixed-camera traffic analytics web application built with **YOLOv8 (`ultralytics`)**, **ByteTrack**, **OpenCV**, **FastAPI**, and a plain **HTML/CSS/JS** interactive frontend (no build step, no external CDN calls at runtime).

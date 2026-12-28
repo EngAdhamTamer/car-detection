@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoadVision — Vehicle Detection, Tracking &amp; Counting</title>
+  <meta name="description" content="Fixed-camera vehicle detection, ByteTrack multi-object tracking, directional line counting, homography speed estimation, and traffic safety alerts — running entirely in the browser." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2322d3ee' stroke-width='2'%3E%3Crect width='24' height='24' rx='5' fill='%23121822' stroke='none'/%3E%3Cpath d='M4 19L9 5M20 19L15 5M12 6v3M12 12v3M12 18v2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 19L9 5M20 19L15 5M12 6v3M12 12v3M12 18v2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <h1>RoadVision Traffic Analytics</h1>
+        <p class="subtitle">YOLOv8 + ByteTrack detections • Directional Counting • Homography Speed Estimates • Safety Alerts</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="runtime-pills">
+        <span class="pill pill-neutral" id="pill-model" title="Detections precomputed from the committed YOLOv8n + ByteTrack cache">Model: YOLOv8n (cached)</span>
+        <span class="pill pill-live" id="pill-compute" title="Analytics latency measured in this browser">Analytics: Live</span>
+        <span class="pill pill-offline" title="No servers, no APIs, no CDN calls: a static page">Static · No Backend</span>
+      </div>
+    </div>
+  </header>
+
+  <div id="error-banner" class="error-banner" hidden role="alert">
+    <span id="error-banner-text"></span>
+    <button id="btn-dismiss-error" type="button" class="btn-icon" aria-label="Dismiss error">&times;</button>
+  </div>
+
+  <main class="workspace">
+    <section class="stage-column">
+      <div class="toolbar">
+        <div class="mode-group" role="group" aria-label="Canvas interaction">
+          <span class="draw-hint-inline" id="draw-hint-inline">Drag either end of the yellow counting line — the counts recompute as you move it.</span>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="layer-toggles">
+            <label><input id="toggle-boxes" type="checkbox" checked /> Boxes</label>
+            <label><input id="toggle-trails" type="checkbox" checked /> Trails</label>
+            <label><input id="toggle-line" type="checkbox" checked /> Line</label>
+            <label><input id="toggle-cal" type="checkbox" checked /> Calibration</label>
+            <label><input id="toggle-zone" type="checkbox" checked /> Zone</label>
+          </div>
+          <button id="btn-reset-defaults" class="btn btn-ghost btn-sm" type="button" title="Restore the default counting line, calibration and zone">
+            Reset Geometry
+          </button>
+        </div>
+      </div>
+
+      <div class="video-stage" id="video-stage">
+        <video id="video-player" preload="auto" muted playsinline loop></video>
+        <canvas id="overlay-canvas"></canvas>
+        <div class="stage-hud-top">
+          <span class="hud-chip mono" id="hud-frame-info">Frame 0 / 0</span>
+          <span class="hud-chip mono" id="hud-active-objects">0 tracked</span>
+          <span class="hud-chip" id="hud-speed-mode">Speed: Estimated (7.3 m &times; 144 m)</span>
+        </div>
+      </div>
+
+      <div class="transport-bar">
+        <div class="transport-buttons">
+          <button id="btn-play-pause" class="btn btn-primary btn-sm" type="button">Play</button>
+          <button id="btn-frame-first" class="btn btn-ghost btn-sm" type="button" title="Jump to Frame 1">Frame 1</button>
+          <button id="btn-step-back" class="btn btn-ghost btn-sm" type="button" title="Previous frame">&lsaquo; 1f</button>
+          <button id="btn-step-fwd" class="btn btn-ghost btn-sm" type="button" title="Next frame">1f &rsaquo;</button>
+          <select id="select-rate" class="select-sm" aria-label="Playback speed">
+            <option value="0.25">0.25&times;</option>
+            <option value="0.5">0.5&times;</option>
+            <option value="1" selected>1.0&times;</option>
+            <option value="1.5">1.5&times;</option>
+          </select>
+        </div>
+
+        <div class="scrubber-wrap">
+          <div id="alert-timeline-markers" class="timeline-markers" aria-hidden="true"></div>
+          <input id="video-scrubber" type="range" min="0" max="100" step="0.01" value="0" aria-label="Video timeline" />
+        </div>
+
+        <div class="time-readout mono" id="time-readout">00:00.0 / 00:00.0</div>
+      </div>
+
+      <section class="disclosure-grid" aria-label="Execution and measurement transparency">
+        <article class="panel disclosure-card">
+          <h2>Execution Mode: Cached vs. Live</h2>
+          <ul class="fact-list">
+            <li>
+              <span class="tag tag-cache">Cached</span>
+              <div>
+                <strong>Detection &amp; Tracking:</strong>
+                <span id="text-det-execution">Loading pipeline status…</span>
+              </div>
+            </li>
+            <li>
+              <span class="tag tag-live">Live</span>
+              <div>
+                <strong>Counting, Calibration &amp; Alerts:</strong>
+                Recomputed in your browser in JavaScript on every line drag or threshold change — no server involved.
+              </div>
+            </li>
+          </ul>
+        </article>
+
+        <article class="panel disclosure-card">
+          <h2>Data Integrity: Measured vs. Estimated</h2>
+          <ul class="fact-list">
+            <li>
+              <span class="tag tag-measured">Measured</span>
+              <div>
+                <strong>Pixel &amp; Frame Events:</strong> Bounding boxes, persistent ByteTrack IDs, frame timestamps, centroid line crossings (A&rarr;B / B&rarr;A), and restricted-polygon entries.
+              </div>
+            </li>
+            <li>
+              <span class="tag tag-estimated">Estimated</span>
+              <div>
+                <strong>Model &amp; Geometry Outputs:</strong> COCO class labels (YOLOv8 confidence) and vehicle speeds in km/h (derived from 4-point planar homography; unverified against radar).
+              </div>
+            </li>
+          </ul>
+        </article>
+      </section>
+    </section>
+
+    <aside class="sidebar-column">
+      <section class="panel" aria-labelledby="heading-counts">
+        <div class="panel-header">
+          <h2 id="heading-counts">Counting Line</h2>
+          <div class="panel-header-actions">
+            <span class="caption" id="counts-mode-label">Measured • Centroid Crossing</span>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-box">
+            <span class="kpi-label">A &rarr; B</span>
+            <div class="kpi-values">
+              <strong id="kpi-ab-live" class="mono">0</strong>
+              <span class="kpi-sub mono" id="kpi-ab-total">/ 0 clip</span>
+            </div>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">B &rarr; A</span>
+            <div class="kpi-values">
+              <strong id="kpi-ba-live" class="mono">0</strong>
+              <span class="kpi-sub mono" id="kpi-ba-total">/ 0 clip</span>
+            </div>
+          </div>
+          <div class="kpi-box kpi-box-accent">
+            <span class="kpi-label">Total</span>
+            <div class="kpi-values">
+              <strong id="kpi-total-live" class="mono">0</strong>
+              <span class="kpi-sub mono" id="kpi-total-clip">/ 0 clip</span>
+            </div>
+          </div>
+        </div>
+
+        <table class="data-table" aria-label="Vehicle counts by class and direction">
+          <thead>
+            <tr>
+              <th>Class</th>
+              <th class="num">A &rarr; B</th>
+              <th class="num">B &rarr; A</th>
+              <th class="num">Live / Clip</th>
+            </tr>
+          </thead>
+          <tbody id="counts-table-body"></tbody>
+        </table>
+      </section>
+
+      <section class="panel" aria-labelledby="heading-calibration">
+        <div class="panel-header">
+          <h2 id="heading-calibration">Perspective Calibration &amp; Speed</h2>
+          <span class="status-badge" id="cal-status-badge">Calibrated</span>
+        </div>
+
+        <div id="speed-readout-card" class="speed-readout-card">
+          <div class="speed-stat">
+            <span class="kpi-label">Active Median (Est.)</span>
+            <strong id="speed-active-median" class="mono">Unavailable</strong>
+          </div>
+          <div class="speed-stat">
+            <span class="kpi-label">Clip Median / Peak (Est.)</span>
+            <strong id="speed-clip-summary" class="mono">Unavailable</strong>
+          </div>
+        </div>
+        <p id="cal-reason-text" class="helper-text"></p>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>Width (m) <small>P1&ndash;P2</small></span>
+            <input id="input-cal-width" type="number" value="7.3" disabled />
+          </label>
+          <label class="field">
+            <span>Length (m) <small>P1&ndash;P4</small></span>
+            <input id="input-cal-length" type="number" value="144" disabled />
+          </label>
+          <label class="field field-full">
+            <span>Calibrated Dominant Travel Direction</span>
+            <input id="input-dominant-dir" type="text" value="Forward (approaching camera)" disabled />
+          </label>
+        </div>
+      </section>
+
+      <section class="panel panel-alerts" aria-labelledby="heading-alerts">
+        <div class="panel-header">
+          <h2 id="heading-alerts">Safety Alerts</h2>
+          <span class="mono caption" id="alerts-total-badge">0 alerts</span>
+        </div>
+
+        <div class="rules-config">
+          <div class="form-grid">
+            <label class="field">
+              <span>Speed Limit (km/h est.)</span>
+              <input id="input-speed-limit" type="number" min="5" max="200" step="1" value="55" />
+            </label>
+            <label class="field">
+              <span>Excessive Speed (km/h est.)</span>
+              <input id="input-excessive-speed" type="number" min="5" max="250" step="1" value="70" />
+            </label>
+          </div>
+
+          <div class="rule-toggles">
+            <label class="rule-check">
+              <input id="rule-speed-limit" type="checkbox" checked />
+              <span>Speed Limit</span>
+              <small id="avail-speed-limit" class="rule-note"></small>
+            </label>
+            <label class="rule-check">
+              <input id="rule-excessive-speed" type="checkbox" checked />
+              <span>Excessive Speed</span>
+              <small id="avail-excessive-speed" class="rule-note"></small>
+            </label>
+            <label class="rule-check">
+              <input id="rule-wrong-way" type="checkbox" checked />
+              <span>Wrong-Way</span>
+              <small id="avail-wrong-way" class="rule-note"></small>
+            </label>
+            <label class="rule-check">
+              <input id="rule-restricted-zone" type="checkbox" checked />
+              <span>Restricted Zone</span>
+              <small id="avail-restricted-zone" class="rule-note"></small>
+            </label>
+          </div>
+        </div>
+
+        <div class="filter-bar" role="tablist" aria-label="Filter alerts by rule">
+          <button class="filter-pill active" data-filter="all" type="button">All <span id="fcount-all">0</span></button>
+          <button class="filter-pill" data-filter="speed_limit" type="button">Speed <span id="fcount-speed_limit">0</span></button>
+          <button class="filter-pill" data-filter="excessive_speed" type="button">Excessive <span id="fcount-excessive_speed">0</span></button>
+          <button class="filter-pill" data-filter="wrong_way" type="button">Wrong-Way <span id="fcount-wrong_way">0</span></button>
+          <button class="filter-pill" data-filter="restricted_zone" type="button">Zone <span id="fcount-restricted_zone">0</span></button>
+        </div>
+
+        <p class="helper-text compact-helper">Click any alert to seek the video directly to that event.</p>
+
+        <div id="alert-list" class="alert-list" role="list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
