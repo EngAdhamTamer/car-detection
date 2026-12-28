@@ -1,860 +1,1043 @@
-/*
- * RoadVision — static, browser-only demo.
- *
- * Detections come precomputed from the committed YOLOv8 + ByteTrack cache
- * (docs/data/demo.json, produced by tools/export_site_data.py). Everything a
- * visitor can change — the counting line and the alert thresholds — is
- * recomputed here in JavaScript, using a port of counting.py and alerts.py.
+/* RoadVision Client-Side Interactive Canvas Viewer
+ * Renders precomputed YOLOv8n + ByteTrack detections on <canvas> via requestAnimationFrame,
+ * with live JS counting-line dragging and live alert recomputation matching Python identically.
  */
-(function () {
+(() => {
   "use strict";
 
-  var A = window.RoadVisionAnalytics;
-  var CLASS_COLORS = {
+  const Analytics = window.RoadVisionAnalytics;
+
+  // Clear visual hierarchy matching the user brief:
+  // - Trails: cyan (#38bdf8)
+  // - Counting line: amber (#f59e0b) with visible "COUNT LINE" label
+  // - Restricted zone: red (#f43f5e)
+  const TRAIL_COLOR = "#38bdf8";
+  const LINE_COLOR = "#f59e0b";
+  const LINE_BRIGHT = "#fbbf24";
+  const ZONE_COLOR = "#f43f5e";
+
+  const CLASS_COLORS = {
     car: "#38bdf8",
-    truck: "#f59e0b",
-    bus: "#fb923c",
-    motorcycle: "#2dd4bf",
+    truck: "#fb923c",
+    bus: "#2dd4bf",
+    motorcycle: "#34d399",
     person: "#a3e635",
   };
-  var DATA = null;
-  var FPS = 25;
-  var FRAME_COUNT = 0;
-  var DURATION = 0;
 
-  var tracks = new Map();     // trackId -> [{frame_idx, timestamp, centroid, bbox, class_name}]
-  var speeds = new Map();     // trackId -> Map(frame -> km/h)
-  var kinematics = new Map(); // trackId -> {alignment, net_m, median_kmh, max_kmh, first_moving_frame, first_moving_ts}
-  var trackClass = new Map();
+  const dom = {
+    video: document.getElementById("video-player"),
+    canvas: document.getElementById("overlay-canvas"),
+    stage: document.getElementById("video-stage"),
+    scrubber: document.getElementById("video-scrubber"),
+    timelineMarkers: document.getElementById("timeline-markers"),
+    timeReadout: document.getElementById("time-readout"),
 
-  var state = {
-    line: null,
-    thresholds: null,
-    counts: null,
-    alerts: null,
-    frame: 0,
-    filter: "all",
-    selectedAlertId: null,
-    drag: null,
-    lastComputeMs: 0,
+    pillTracks: document.getElementById("pill-tracks"),
+    pillEngine: document.getElementById("pill-engine"),
+    errorBanner: document.getElementById("error-banner"),
+    errorBannerText: document.getElementById("error-banner-text"),
+
+    toggleBoxes: document.getElementById("toggle-boxes"),
+    toggleIds: document.getElementById("toggle-ids"),
+    toggleTrails: document.getElementById("toggle-trails"),
+    toggleLine: document.getElementById("toggle-line"),
+    toggleZone: document.getElementById("toggle-zone"),
+    btnResetLine: document.getElementById("btn-reset-line"),
+
+    btnPlayPause: document.getElementById("btn-play-pause"),
+    btnStepBack: document.getElementById("btn-step-back"),
+    btnStepFwd: document.getElementById("btn-step-fwd"),
+    selectRate: document.getElementById("select-rate"),
+
+    kpiAbLive: document.getElementById("kpi-ab-live"),
+    kpiAbClip: document.getElementById("kpi-ab-clip"),
+    kpiBaLive: document.getElementById("kpi-ba-live"),
+    kpiBaClip: document.getElementById("kpi-ba-clip"),
+    kpiTotalLive: document.getElementById("kpi-total-live"),
+    kpiTotalClip: document.getElementById("kpi-total-clip"),
+    classTableBody: document.getElementById("class-table-body"),
+
+    speedActiveMedian: document.getElementById("speed-active-median"),
+    speedActivePeak: document.getElementById("speed-active-peak"),
+    speedClipMedian: document.getElementById("speed-clip-median"),
+    speedClipPeak: document.getElementById("speed-clip-peak"),
+    trackInspector: document.getElementById("track-inspector"),
+
+    alertsProgressCount: document.getElementById("alerts-progress-count"),
+    rulePills: Array.from(document.querySelectorAll(".rule-pill")),
+    inputSpeedLimit: document.getElementById("input-speed-limit"),
+    inputExcessiveSpeed: document.getElementById("input-excessive-speed"),
+    inputMinDuration: document.getElementById("input-min-duration"),
+    btnResetAlerts: document.getElementById("btn-reset-alerts"),
+    alertList: document.getElementById("alert-list"),
   };
 
-  var dom = {};
-  var ctx = null;
-  var rafId = null;
+  const ctx = dom.canvas.getContext("2d");
 
-  // ---------- helpers ----------
-  function $(id) { return document.getElementById(id); }
-  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
-  function formatTime(seconds) {
-    var s = Math.max(0, Number(seconds) || 0);
-    var m = Math.floor(s / 60);
-    var rest = s - m * 60;
-    return String(m).padStart(2, "0") + ":" + rest.toFixed(1).padStart(4, "0");
-  }
-  function median(values) {
-    if (!values.length) return null;
-    var sorted = values.slice().sort(function (a, b) { return a - b; });
-    var mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-  }
-  function showError(message) {
-    dom.errorText.textContent = message;
+  const state = {
+    scene: null,
+    trails: new Map(), // track_id -> Array<{ f, x, y }>
+    clipSpeedSummary: { median: null, peak: null },
+
+    countingLine: { p1: [15, 265], p2: [945, 452] },
+    defaultLine: { p1: [15, 265], p2: [945, 452] },
+    alertConfig: {
+      speed_limit_kmh: 55,
+      excessive_speed_kmh: 70,
+      min_speed_frames: 8,
+      min_zone_frames: 3,
+      wrong_way_alignment_threshold: -0.55,
+      restricted_polygon: [],
+      enable_speed_limit: true,
+      enable_excessive_speed: true,
+      enable_wrong_way: true,
+      enable_restricted_zone: true,
+    },
+
+    counts: null,
+    alertsResult: null,
+    alertFilter: "all",
+    selectedAlertId: null,
+    inspectedTrackId: null,
+    spotlightTrackId: null,
+    spotlightUntilMs: 0,
+
+    // Dragging state for counting line endpoints
+    dragIndex: null, // 0 for p1 (A), 1 for p2 (B)
+    hoverIndex: null,
+
+    lastRenderedFrame: -1,
+    dirtyOverlay: true,
+  };
+
+  function showError(msg) {
+    dom.errorBannerText.textContent = msg;
     dom.errorBanner.hidden = false;
   }
 
-  // ---------- data ----------
-  function buildStructures(payload) {
-    DATA = payload;
-    FPS = Number(payload.video.fps) || 25;
-    FRAME_COUNT = payload.frames.length;
-    DURATION = Number(payload.video.duration_s) || FRAME_COUNT / FPS;
-
-    payload.tracks.forEach(function (t) {
-      kinematics.set(t.id, {
-        alignment: t.alignment,
-        net_m: t.net_m,
-        median_kmh: t.median_kmh,
-        max_kmh: t.max_kmh,
-        first_moving_frame: t.first_moving_frame,
-        first_moving_ts: t.first_moving_ts,
-      });
-      trackClass.set(t.id, t.class);
-    });
-
-    payload.frames.forEach(function (row, fidx) {
-      row.forEach(function (d) {
-        var tid = d[0];
-        if (!tracks.has(tid)) tracks.set(tid, []);
-        tracks.get(tid).push({
-          frame_idx: fidx,
-          timestamp: fidx / FPS,
-          centroid: [d[5], d[6]],
-          bbox: [d[1], d[2], d[3], d[4]],
-          class_name: trackClass.get(tid) || "car",
-        });
-        if (d[7] !== null && d[7] !== undefined) {
-          if (!speeds.has(tid)) speeds.set(tid, new Map());
-          speeds.get(tid).set(fidx, d[7]);
-        }
-      });
-    });
+  function formatTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mins = Math.floor(s / 60);
+    const rem = s - mins * 60;
+    return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
   }
 
-  // ---------- analytics ----------
-  function recomputeLine() {
-    var t0 = performance.now();
-    state.counts = A.countLineCrossings(tracks, state.line, DATA.classes);
-    state.lastComputeMs = performance.now() - t0;
-    renderCounts(state.frame);
-    renderTimelineMarkers();
-    updateComputePill();
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function currentFrameIdx() {
+    if (!state.scene || !state.scene.frames.length) return 0;
+    const fps = state.scene.video.fps || 25;
+    const idx = Math.round((dom.video.currentTime || 0) * fps);
+    return clamp(idx, 0, state.scene.frames.length - 1);
+  }
+
+  function getVideoRect() {
+    const cw = dom.canvas.clientWidth || 1;
+    const ch = dom.canvas.clientHeight || 1;
+    const vw = state.scene ? state.scene.video.width : 1280;
+    const vh = state.scene ? state.scene.video.height : 720;
+    const scale = Math.min(cw / vw, ch / vh);
+    const rw = vw * scale;
+    const rh = vh * scale;
+    return { ox: (cw - rw) * 0.5, oy: (ch - rh) * 0.5, rw, rh, scale, cw, ch };
+  }
+
+  function videoToCanvas(vx, vy) {
+    const r = getVideoRect();
+    return [r.ox + vx * r.scale, r.oy + vy * r.scale];
+  }
+
+  function canvasToVideo(cx, cy) {
+    const r = getVideoRect();
+    const vw = state.scene ? state.scene.video.width : 1280;
+    const vh = state.scene ? state.scene.video.height : 720;
+    const vx = clamp((cx - r.ox) / r.scale, 0, vw);
+    const vy = clamp((cy - r.oy) / r.scale, 0, vh);
+    return [Math.round(vx * 10) / 10, Math.round(vy * 10) / 10];
+  }
+
+  function resizeCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const cw = dom.canvas.clientWidth;
+    const ch = dom.canvas.clientHeight;
+    if (cw <= 0 || ch <= 0) return;
+    const tw = Math.round(cw * dpr);
+    const th = Math.round(ch * dpr);
+    if (dom.canvas.width !== tw || dom.canvas.height !== th) {
+      dom.canvas.width = tw;
+      dom.canvas.height = th;
+      state.dirtyOverlay = true;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  // ---- Live Client-Side Recompute ----
+  function recomputeCounts() {
+    if (!state.scene) return;
+    const t0 = performance.now();
+    state.counts = Analytics.countLineCrossings(
+      state.scene.tracks,
+      state.countingLine,
+      state.scene.classes
+    );
+    const ms = (performance.now() - t0).toFixed(1);
+    dom.pillEngine.textContent = `Client-Side JS: ${ms} ms`;
+
+    const isDefault =
+      Math.hypot(
+        state.countingLine.p1[0] - state.defaultLine.p1[0],
+        state.countingLine.p1[1] - state.defaultLine.p1[1]
+      ) < 0.5 &&
+      Math.hypot(
+        state.countingLine.p2[0] - state.defaultLine.p2[0],
+        state.countingLine.p2[1] - state.defaultLine.p2[1]
+      ) < 0.5;
+    dom.btnResetLine.hidden = isDefault;
+
+    renderCountsUI(currentFrameIdx());
+    state.dirtyOverlay = true;
   }
 
   function recomputeAlerts() {
-    var t0 = performance.now();
-    state.alerts = A.evaluateAlerts(tracks, kinematics, speeds, state.thresholds, DATA.classes);
-    state.lastComputeMs = performance.now() - t0;
-    renderAlerts(state.frame);
+    if (!state.scene) return;
+    const t0 = performance.now();
+    state.alertsResult = Analytics.evaluateAlerts(
+      state.scene.tracks,
+      state.scene.kinematics,
+      state.alertConfig
+    );
+    const ms = (performance.now() - t0).toFixed(1);
+    dom.pillEngine.textContent = `Client-Side JS: ${ms} ms`;
+
     renderTimelineMarkers();
-    renderRuleAvailability();
-    updateComputePill();
+    renderAlertsUI(currentFrameIdx());
+    state.dirtyOverlay = true;
   }
 
-  function updateComputePill() {
-    dom.pillCompute.textContent = "Analytics: " + state.lastComputeMs.toFixed(1) + " ms in browser";
-  }
+  // ---- Sidebar Rendering ----
+  function renderCountsUI(fidx) {
+    if (!state.counts || !state.scene) return;
+    const { totals, events } = state.counts;
 
-  // ---------- panels ----------
-  function renderCounts(fidx) {
-    var totals = state.counts.totals;
-    var live = { "A->B": 0, "B->A": 0, total: 0 };
-    var liveByClass = {};
-    state.counts.events.forEach(function (e) {
-      if (e.frame_idx > fidx) return;
-      live[e.direction] += 1;
-      live.total += 1;
-      if (!liveByClass[e.class_name]) liveByClass[e.class_name] = 0;
-      liveByClass[e.class_name] += 1;
-    });
-
-    dom.kpiAB.textContent = String(live["A->B"]);
-    dom.kpiABTotal.textContent = "/ " + totals["A->B"] + " clip";
-    dom.kpiBA.textContent = String(live["B->A"]);
-    dom.kpiBATotal.textContent = "/ " + totals["B->A"] + " clip";
-    dom.kpiTotal.textContent = String(live.total);
-    dom.kpiTotalClip.textContent = "/ " + totals.total + " clip";
-
-    var rows = "";
-    DATA.classes.forEach(function (cls) {
-      var c = totals.by_class[cls] || { "A->B": 0, "B->A": 0, total: 0 };
-      var color = CLASS_COLORS[cls] || "#cbd5e1";
-      var liveAB = 0;
-      var liveBA = 0;
-      var liveTotal = 0;
-      state.counts.events.forEach(function (e) {
-        if (e.frame_idx > fidx || e.class_name !== cls) return;
-        if (e.direction === "A->B") liveAB += 1;
-        else liveBA += 1;
-        liveTotal += 1;
-      });
-      rows +=
-        '<tr><td><span class="class-swatch" style="background:' + color + '"></span>' + cls + "</td>" +
-        '<td class="num">' + liveAB + ' <span class="kpi-sub">/ ' + c["A->B"] + "</span></td>" +
-        '<td class="num">' + liveBA + ' <span class="kpi-sub">/ ' + c["B->A"] + "</span></td>" +
-        '<td class="num">' + liveTotal + ' <span class="kpi-sub">/ ' + c.total + "</span></td></tr>";
-    });
-    dom.countsTableBody.innerHTML = rows;
-  }
-
-  function renderCalibration(fidx) {
-    var active = DATA.frames[fidx] || [];
-    var activeSpeeds = [];
-    active.forEach(function (d) {
-      if (d[7] !== null && d[7] !== undefined) activeSpeeds.push(d[7]);
-    });
-    var activeMedian = median(activeSpeeds);
-    dom.speedActiveMedian.textContent = activeMedian === null ? "Unavailable" : "~" + activeMedian.toFixed(1) + " km/h est.";
-
-    var medians = [];
-    var peaks = [];
-    kinematics.forEach(function (k) {
-      if (k.median_kmh !== null && k.median_kmh !== undefined) medians.push(k.median_kmh);
-      if (k.max_kmh !== null && k.max_kmh !== undefined) peaks.push(k.max_kmh);
-    });
-    var clipMedian = median(medians);
-    var clipPeak = peaks.length ? Math.max.apply(null, peaks) : null;
-    dom.speedClipSummary.textContent =
-      clipMedian === null ? "Unavailable" : "~" + clipMedian.toFixed(1) + " / ~" + clipPeak.toFixed(1) + " km/h est.";
-
-    dom.calStatus.textContent = "Calibrated";
-    dom.calReason.textContent =
-      "Ground-plane scale: " + DATA.defaults.calibration.width_m + " m wide × " + DATA.defaults.calibration.length_m +
-      " m long, dominant direction " + DATA.defaults.calibration.dominant_direction + ", calibrated carriageway only.";
-  }
-
-  function renderRuleAvailability() {
-    var avail = state.alerts.rule_availability;
-    var map = {
-      "speed_limit": dom.availSpeedLimit,
-      "excessive_speed": dom.availExcessive,
-      "wrong_way": dom.availWrongWay,
-      "restricted_zone": dom.availZone,
-    };
-    Object.keys(map).forEach(function (rule) {
-      var el = map[rule];
-      if (!el) return;
-      var info = avail[rule];
-      el.textContent = info.available ? "" : info.reason || "Unavailable";
-      el.classList.toggle("rule-note-off", !info.available);
-    });
-  }
-
-  function renderAlerts(fidx) {
-    var alerts = state.alerts.alerts;
-    var counts = { all: alerts.length, speed_limit: 0, excessive_speed: 0, wrong_way: 0, restricted_zone: 0 };
-    alerts.forEach(function (a) { counts[a.rule] += 1; });
-
-    dom.fcountAll.textContent = String(counts.all);
-    dom.fcountSpeed.textContent = String(counts.speed_limit);
-    dom.fcountExcessive.textContent = String(counts.excessive_speed);
-    dom.fcountWrong.textContent = String(counts.wrong_way);
-    dom.fcountZone.textContent = String(counts.restricted_zone);
-    dom.alertsTotalBadge.textContent = alerts.length + (alerts.length === 1 ? " alert" : " alerts");
-
-    var visible = alerts.filter(function (a) {
-      return state.filter === "all" || a.rule === state.filter;
-    });
-
-    if (!visible.length) {
-      dom.alertList.innerHTML = '<p class="helper-text">No alerts match this filter.</p>';
-      return;
+    let liveAB = 0;
+    let liveBA = 0;
+    const liveByClass = {};
+    for (const c of state.scene.classes) {
+      liveByClass[c] = { "A->B": 0, "B->A": 0, total: 0 };
     }
 
-    dom.alertList.innerHTML = visible
-      .map(function (a) {
-        var stateCls = a.frame_idx <= fidx ? "passed" : "upcoming";
-        var selCls = state.selectedAlertId === a.id ? "selected" : "";
-        var speedText = a.speed_kmh === null || a.speed_kmh === undefined ? "speed n/a" : "~" + a.speed_kmh.toFixed(1) + " km/h est.";
-        return (
-          '<button type="button" class="alert-item rule-' + a.rule + " " + stateCls + " " + selCls + '" data-alert-id="' + a.id + '" data-frame="' + a.frame_idx + '">' +
-          '<div class="alert-top">' +
-          '<span class="alert-rule ' + a.rule + '">' + a.rule_label + "</span>" +
-          '<span class="alert-time mono">' + formatTime(a.timestamp) + " (f" + a.frame_idx + ")</span>" +
-          "</div>" +
-          '<div class="alert-meta mono"><span>Track #' + a.track_id + "</span><span>&bull;</span><span>" + a.class_name + "</span><span>&bull;</span><span>" + speedText + "</span></div>" +
-          '<div class="alert-detail">' + a.detail + "</div>" +
-          "</button>"
-        );
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.frame_idx <= fidx) {
+        if (ev.direction === "A->B") liveAB++;
+        else liveBA++;
+        liveByClass[ev.class_name][ev.direction]++;
+        liveByClass[ev.class_name].total++;
+      }
+    }
+
+    dom.kpiAbLive.textContent = String(liveAB);
+    dom.kpiAbClip.textContent = `/ ${totals["A->B"]}`;
+    dom.kpiBaLive.textContent = String(liveBA);
+    dom.kpiBaClip.textContent = `/ ${totals["B->A"]}`;
+    dom.kpiTotalLive.textContent = String(liveAB + liveBA);
+    dom.kpiTotalClip.textContent = `/ ${totals.total}`;
+
+    dom.classTableBody.innerHTML = state.scene.classes
+      .map((cls) => {
+        const live = liveByClass[cls];
+        const clip = totals.by_class[cls] || { "A->B": 0, "B->A": 0, total: 0 };
+        const color = CLASS_COLORS[cls] || "#cbd5e1";
+        return `
+          <tr>
+            <td><span class="swatch" style="background:${color}"></span>${cls}</td>
+            <td class="num">${live["A->B"]}</td>
+            <td class="num">${live["B->A"]}</td>
+            <td class="num">${live.total} <span class="kpi-clip">/ ${clip.total}</span></td>
+          </tr>`;
       })
       .join("");
+  }
+
+  function renderSpeedUI(fidx) {
+    if (!state.scene) return;
+    const fMap = state.scene.frameSpeeds.get(fidx);
+    if (fMap && fMap.size > 0) {
+      const vals = Array.from(fMap.values()).sort((a, b) => a - b);
+      const med = vals[Math.floor(vals.length / 2)];
+      const peak = vals[vals.length - 1];
+      dom.speedActiveMedian.textContent = `~${med.toFixed(1)} km/h est.`;
+      dom.speedActivePeak.textContent = `~${peak.toFixed(1)} km/h est.`;
+    } else {
+      dom.speedActiveMedian.textContent = "No vehicle in quad";
+      dom.speedActivePeak.textContent = "--";
+    }
+
+    if (state.clipSpeedSummary.median !== null) {
+      dom.speedClipMedian.textContent = `~${state.clipSpeedSummary.median.toFixed(1)} km/h est.`;
+      dom.speedClipPeak.textContent = `~${state.clipSpeedSummary.peak.toFixed(1)} km/h est.`;
+    }
+
+    if (state.inspectedTrackId !== null) {
+      const k = state.scene.kinematics.get(state.inspectedTrackId);
+      const obs = state.scene.tracks.get(state.inspectedTrackId);
+      if (k && obs && obs.length) {
+        const cls = obs[0].class_name;
+        const medTxt = k.median_speed_kmh !== null ? `${k.median_speed_kmh.toFixed(1)} km/h` : "N/A";
+        const maxTxt = k.max_speed_kmh !== null ? `${k.max_speed_kmh.toFixed(1)} km/h` : "N/A";
+        dom.trackInspector.textContent = `Track #${state.inspectedTrackId} (${cls}) · Median ${medTxt} · Max ${maxTxt} (est.)`;
+        dom.trackInspector.hidden = false;
+      }
+    }
   }
 
   function renderTimelineMarkers() {
-    if (!state.alerts) return;
-    var html = state.alerts.alerts
-      .map(function (a) {
-        var left = clamp((a.timestamp / DURATION) * 100, 0, 100);
-        return '<span class="timeline-marker ' + a.rule + '" style="left:' + left.toFixed(2) + '%" title="' + a.rule_label + " · " + formatTime(a.timestamp) + '"></span>';
+    if (!state.alertsResult || !state.scene) return;
+    const dur = Math.max(state.scene.video.duration_s || 1, 0.1);
+    dom.timelineMarkers.innerHTML = state.alertsResult.alerts
+      .map((a) => {
+        const pct = clamp((a.timestamp / dur) * 100, 0, 100);
+        return `<span class="timeline-marker ${a.rule}" style="left:${pct.toFixed(2)}%"></span>`;
       })
       .join("");
-    dom.timelineMarkers.innerHTML = html;
   }
 
-  function renderHud(fidx) {
-    var row = DATA.frames[fidx] || [];
-    dom.hudFrameInfo.textContent = "Frame " + String(fidx + 1).padStart(3, "0") + " / " + FRAME_COUNT + "  (" + formatTime(fidx / FPS) + " / " + formatTime(DURATION) + ")";
-    dom.hudActive.textContent = row.length + " tracked";
-    dom.timeReadout.textContent = formatTime(fidx / FPS) + " / " + formatTime(DURATION);
-  }
+  function renderAlertsUI(fidx) {
+    if (!state.alertsResult) return;
+    const { alerts, summary } = state.alertsResult;
 
-  // ---------- canvas ----------
-  function resizeCanvas() {
-    var video = dom.video;
-    var rect = video.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    var dpr = window.devicePixelRatio || 1;
-    dom.canvas.width = Math.round(rect.width * dpr);
-    dom.canvas.height = Math.round(rect.height * dpr);
-    dom.canvas.style.width = rect.width + "px";
-    dom.canvas.style.height = rect.height + "px";
-    draw();
-  }
-
-  function sx() { return dom.canvas.width / DATA.video.width; }
-  function sy() { return dom.canvas.height / DATA.video.height; }
-
-  function drawChip(text, x, y, opts) {
-    var o = opts || {};
-    ctx.font = (o.bold === false ? "500 " : "600 ") + (o.size || 11) + "px ui-monospace, SFMono-Regular, Menlo, monospace";
-    var padX = 5;
-    var h = (o.size || 11) + 7;
-    var w = ctx.measureText(text).width + padX * 2;
-    var bx = clamp(x, 2, dom.canvas.width - w - 2);
-    var by = Math.max(2, y - h);
-    ctx.fillStyle = o.bg || "rgba(9, 14, 22, 0.82)";
-    ctx.strokeStyle = o.border || "rgba(56, 189, 248, 0.55)";
-    ctx.lineWidth = 1;
-    if (ctx.roundRect) {
-      ctx.beginPath();
-      ctx.roundRect(bx, by, w, h, 3);
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      ctx.fillRect(bx, by, w, h);
-      ctx.strokeRect(bx, by, w, h);
+    let triggeredCount = 0;
+    for (let i = 0; i < alerts.length; i++) {
+      if (alerts[i].frame_idx <= fidx) triggeredCount++;
     }
-    ctx.fillStyle = o.color || "#e8eef7";
-    ctx.textBaseline = "middle";
-    ctx.fillText(text, bx + padX, by + h / 2 + 0.5);
-    return { x: bx, y: by, w: w, h: h };
-  }
+    dom.alertsProgressCount.textContent = `${triggeredCount} / ${summary.total}`;
 
-  function draw() {
-    if (!DATA || !ctx) return;
-    var W = dom.canvas.width;
-    var H = dom.canvas.height;
-    var scaleX = sx();
-    var scaleY = sy();
-    ctx.clearRect(0, 0, W, H);
-
-    var fidx = state.frame;
-    var row = DATA.frames[fidx] || [];
-
-    // trails first so boxes sit on top
-    if (dom.toggleTrails.checked) {
-      row.forEach(function (d) {
-        var tid = d[0];
-        var obs = tracks.get(tid);
-        if (!obs) return;
-        var idx = obs.findIndex(function (o) { return o.frame_idx === fidx; });
-        if (idx < 1) return;
-        var start = Math.max(0, idx - 14);
-        ctx.beginPath();
-        for (var i = start; i <= idx; i += 1) {
-          var p = obs[i].centroid;
-          var px = p[0] * scaleX;
-          var py = p[1] * scaleY;
-          if (i === start) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-
-        // arrow head at the newest point
-        if (idx > start) {
-          var a = obs[idx - 1].centroid;
-          var b = obs[idx].centroid;
-          var ax = a[0] * scaleX;
-          var ay = a[1] * scaleY;
-          var bx2 = b[0] * scaleX;
-          var by2 = b[1] * scaleY;
-          var ang = Math.atan2(by2 - ay, bx2 - ax);
-          ctx.beginPath();
-          ctx.moveTo(bx2, by2);
-          ctx.lineTo(bx2 - 7 * Math.cos(ang - 0.4), by2 - 7 * Math.sin(ang - 0.4));
-          ctx.lineTo(bx2 - 7 * Math.cos(ang + 0.4), by2 - 7 * Math.sin(ang + 0.4));
-          ctx.closePath();
-          ctx.fillStyle = "rgba(56, 189, 248, 0.75)";
-          ctx.fill();
-        }
-      });
+    document.getElementById("rcount-all").textContent = String(summary.total);
+    for (const r of ["speed_limit", "excessive_speed", "wrong_way", "restricted_zone"]) {
+      const el = document.getElementById(`rcount-${r}`);
+      if (el) el.textContent = String(summary.by_rule[r] || 0);
     }
 
-    // calibration quad
-    if (dom.toggleCal.checked && DATA.defaults.calibration && DATA.defaults.calibration.points && DATA.defaults.calibration.points.length === 4) {
-      var pts = DATA.defaults.calibration.points;
-      ctx.beginPath();
-      pts.forEach(function (p, i) {
-        var px = p[0] * scaleX;
-        var py = p[1] * scaleY;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.closePath();
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-      ctx.fillStyle = "rgba(34, 211, 238, 0.08)";
-      ctx.fill();
-      pts.forEach(function (p) {
-        ctx.beginPath();
-        ctx.arc(p[0] * scaleX, p[1] * scaleY, 4, 0, Math.PI * 2);
-        ctx.fillStyle = "#22d3ee";
-        ctx.fill();
-      });
-      drawChip(
-        DATA.defaults.calibration.width_m + " m × " + DATA.defaults.calibration.length_m + " m (est. scale)",
-        pts[0][0] * scaleX + 6,
-        pts[0][1] * scaleY - 4,
-        { border: "rgba(34, 211, 238, 0.5)", color: "#a5f3fc" }
-      );
-    }
+    const filtered = state.alertFilter === "all"
+      ? alerts
+      : alerts.filter((a) => a.rule === state.alertFilter);
 
-    // restricted zone
-    if (dom.toggleZone.checked && state.thresholds.restricted_polygon && state.thresholds.restricted_polygon.length >= 3) {
-      var poly = state.thresholds.restricted_polygon;
-      ctx.beginPath();
-      poly.forEach(function (p, i) {
-        var px = p[0] * scaleX;
-        var py = p[1] * scaleY;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.closePath();
-      ctx.fillStyle = "rgba(244, 63, 94, 0.16)";
-      ctx.fill();
-      ctx.strokeStyle = "#f43f5e";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      var cxSum = 0;
-      var topY = Infinity;
-      poly.forEach(function (p) { cxSum += p[0]; if (p[1] < topY) topY = p[1]; });
-      drawChip("RESTRICTED ZONE", (cxSum / poly.length) * scaleX - 46, topY * scaleY - 2, {
-        border: "rgba(244, 63, 94, 0.6)",
-        color: "#fecdd3",
-      });
-    }
-
-    // boxes
-    if (dom.toggleBoxes.checked) {
-      row.forEach(function (d) {
-        var tid = d[0];
-        var x1 = d[1] * scaleX;
-        var y1 = d[2] * scaleY;
-        var x2 = d[3] * scaleX;
-        var y2 = d[4] * scaleY;
-        var cls = trackClass.get(tid) || "car";
-        ctx.strokeStyle = CLASS_COLORS[cls] || "#38bdf8";
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x1, y1, Math.max(1, x2 - x1), Math.max(1, y2 - y1));
-
-        var label = "#" + tid + " " + cls;
-        if (d[7] !== null && d[7] !== undefined) label += " · ~" + Number(d[7]).toFixed(0) + " km/h est.";
-        drawChip(label, x1, y1 - 1, { border: "rgba(56, 189, 248, 0.5)" });
-      });
-    }
-
-    // counting line (emerald, so it never blends with the cyan vehicle trails)
-    if (dom.toggleLine.checked && state.line) {
-      var LINE_COLOR = "#10e691";
-      var p1 = state.line.p1;
-      var p2 = state.line.p2;
-      var lp1x = p1[0] * scaleX;
-      var lp1y = p1[1] * scaleY;
-      var lp2x = p2[0] * scaleX;
-      var lp2y = p2[1] * scaleY;
-
-      ctx.beginPath();
-      ctx.moveTo(lp1x, lp1y);
-      ctx.lineTo(lp2x, lp2y);
-      ctx.strokeStyle = LINE_COLOR;
-      ctx.lineWidth = 3.2;
-      ctx.stroke();
-
-      var dx = lp2x - lp1x;
-      var dy = lp2y - lp1y;
-      var len = Math.hypot(dx, dy) || 1;
-      var nx = -dy / len;
-      var ny = dx / len;
-      var mx = (lp1x + lp2x) * 0.5;
-      var my = (lp1y + lp2y) * 0.5;
-
-      drawChip("COUNT LINE", lp1x + dx * 0.66 - 40, lp1y + dy * 0.66 - ny * 18 - 6, {
-        border: LINE_COLOR,
-        color: LINE_COLOR,
-      });
-
-      drawChip("Side A", mx - nx * 26 - 20, my - ny * 26 + 12, { border: "rgba(16, 230, 145, 0.5)", color: "#a7f3d0" });
-      drawChip("Side B", mx + nx * 26 - 20, my + ny * 26 + 12, { border: "rgba(16, 230, 145, 0.5)", color: "#a7f3d0" });
-
-      // direction arrow (A -> B) across the line
-      var ang = Math.atan2(ny, nx);
-      ctx.save();
-      ctx.translate(mx, my);
-      ctx.rotate(ang);
-      ctx.beginPath();
-      ctx.moveTo(14, 0);
-      ctx.lineTo(-2, -7);
-      ctx.lineTo(-2, 7);
-      ctx.closePath();
-      ctx.fillStyle = LINE_COLOR;
-      ctx.fill();
-      ctx.restore();
-
-      [[p1, "A", lp1x, lp1y], [p2, "B", lp2x, lp2y]].forEach(function (pair) {
-        var px = pair[2];
-        var py = pair[3];
-        ctx.beginPath();
-        ctx.arc(px, py, 8, 0, Math.PI * 2);
-        ctx.fillStyle = LINE_COLOR;
-        ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "#0b0f16";
-        ctx.stroke();
-        ctx.fillStyle = "#04120c";
-        ctx.font = "700 10px ui-monospace, monospace";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(pair[1], px, py + 0.5);
-        ctx.textAlign = "left";
-      });
-    }
-
-    // crossing points that have already happened
-    if (state.counts && dom.toggleLine.checked) {
-      state.counts.events.forEach(function (e) {
-        if (e.frame_idx > fidx) return;
-        var px = e.point[0] * scaleX;
-        var py = e.point[1] * scaleY;
-        ctx.beginPath();
-        ctx.arc(px, py, 4, 0, Math.PI * 2);
-        ctx.fillStyle = e.direction === "A->B" ? "#34d399" : "#f472b6";
-        ctx.fill();
-      });
-    }
-  }
-
-  // ---------- frame sync ----------
-  function currentFrameFromVideo() {
-    if (!DATA) return 0;
-    return clamp(Math.round(dom.video.currentTime * FPS), 0, FRAME_COUNT - 1);
-  }
-
-  function setFrame(fidx) {
-    var f = clamp(fidx, 0, FRAME_COUNT - 1);
-    state.frame = f;
-    renderHud(f);
-    renderCounts(f);
-    renderCalibration(f);
-    renderAlerts(f);
-    draw();
-    dom.scrubber.value = String((f / Math.max(1, FRAME_COUNT - 1)) * 100);
-  }
-
-  function tick() {
-    if (!dom.video.paused && !dom.video.ended) {
-      var f = currentFrameFromVideo();
-      if (f !== state.frame) setFrame(f);
-    }
-    rafId = requestAnimationFrame(tick);
-  }
-
-  // ---------- interaction ----------
-  function videoPoint(evt) {
-    var rect = dom.canvas.getBoundingClientRect();
-    return [
-      (evt.clientX - rect.left) * (DATA.video.width / rect.width),
-      (evt.clientY - rect.top) * (DATA.video.height / rect.height),
-    ];
-  }
-
-  function distanceToSegment(p, a, b) {
-    var vx = b[0] - a[0];
-    var vy = b[1] - a[1];
-    var wx = p[0] - a[0];
-    var wy = p[1] - a[1];
-    var lenSq = vx * vx + vy * vy;
-    if (lenSq < 1e-9) return Math.hypot(wx, wy);
-    var t = clamp((wx * vx + wy * vy) / lenSq, 0, 1);
-    return Math.hypot(p[0] - (a[0] + t * vx), p[1] - (a[1] + t * vy));
-  }
-
-  function onPointerDown(evt) {
-    if (!state.line) return;
-    var p = videoPoint(evt);
-    var tol = 22;
-    var d1 = Math.hypot(p[0] - state.line.p1[0], p[1] - state.line.p1[1]);
-    var d2 = Math.hypot(p[0] - state.line.p2[0], p[1] - state.line.p2[1]);
-
-    if (d1 <= tol) state.drag = { kind: "p1" };
-    else if (d2 <= tol) state.drag = { kind: "p2" };
-    else if (distanceToSegment(p, state.line.p1, state.line.p2) <= 14) {
-      state.drag = { kind: "line", start: p, origin: { p1: state.line.p1.slice(), p2: state.line.p2.slice() } };
-    } else return;
-
-    dom.canvas.setPointerCapture(evt.pointerId);
-    dom.canvas.style.cursor = "grabbing";
-    evt.preventDefault();
-  }
-
-  function onPointerMove(evt) {
-    if (!state.line) return;
-    var p = videoPoint(evt);
-
-    if (!state.drag) {
-      var d1 = Math.hypot(p[0] - state.line.p1[0], p[1] - state.line.p1[1]);
-      var d2 = Math.hypot(p[0] - state.line.p2[0], p[1] - state.line.p2[1]);
-      dom.canvas.style.cursor =
-        d1 <= 22 || d2 <= 22 ? "grab" : distanceToSegment(p, state.line.p1, state.line.p2) <= 14 ? "grab" : "default";
+    if (!filtered.length) {
+      dom.alertList.innerHTML = `<div class="empty-state">No alerts match the current thresholds and filter.</div>`;
       return;
     }
 
-    if (state.drag.kind === "p1") {
-      state.line.p1 = [clamp(p[0], 0, DATA.video.width), clamp(p[1], 0, DATA.video.height)];
-    } else if (state.drag.kind === "p2") {
-      state.line.p2 = [clamp(p[0], 0, DATA.video.width), clamp(p[1], 0, DATA.video.height)];
-    } else {
-      var dx = p[0] - state.drag.start[0];
-      var dy = p[1] - state.drag.start[1];
-      state.line.p1 = [
-        clamp(state.drag.origin.p1[0] + dx, 0, DATA.video.width),
-        clamp(state.drag.origin.p1[1] + dy, 0, DATA.video.height),
-      ];
-      state.line.p2 = [
-        clamp(state.drag.origin.p2[0] + dx, 0, DATA.video.width),
-        clamp(state.drag.origin.p2[1] + dy, 0, DATA.video.height),
-      ];
+    dom.alertList.innerHTML = filtered
+      .map((a) => {
+        const valTxt = a.speed_kmh !== null ? `~${a.speed_kmh.toFixed(1)} km/h est.` : "Speed N/A";
+        const clsState = a.frame_idx <= fidx ? "triggered" : "upcoming";
+        const sel = a.id === state.selectedAlertId ? "selected" : "";
+        return `
+          <button type="button" class="alert-item rule-${a.rule} ${clsState} ${sel}" data-alert-id="${a.id}" data-frame="${a.frame_idx}" data-track="${a.track_id}">
+            <div class="alert-row-top">
+              <span class="alert-type ${a.rule}">${a.rule_label}</span>
+              <span class="alert-time mono">${formatTime(a.timestamp)}</span>
+            </div>
+            <div class="alert-row-meta mono">
+              <span>#${a.track_id} ${a.class_name}</span>
+              <span>${valTxt}</span>
+            </div>
+          </button>`;
+      })
+      .join("");
+  }
+
+  // ---- Canvas Drawing (mirrors demo/roadvision_demo.mp4) ----
+  function drawArrow(x1, y1, x2, y2, color, width) {
+    const head = 8;
+    const ang = Math.atan2(y2 - y1, x2 - x1);
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - head * Math.cos(ang - Math.PI / 6), y2 - head * Math.sin(ang - Math.PI / 6));
+    ctx.lineTo(x2 - head * Math.cos(ang + Math.PI / 6), y2 - head * Math.sin(ang + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawRoundedRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function renderCanvas(fidx) {
+    resizeCanvas();
+    const rect = getVideoRect();
+    ctx.clearRect(0, 0, rect.cw, rect.ch);
+    if (!state.scene) return;
+
+    const frame = state.scene.frames[fidx];
+    const dets = frame ? frame.detections : [];
+    const curSpeeds = state.scene.frameSpeeds.get(fidx);
+    const alerts = state.alertsResult ? state.alertsResult.alerts : [];
+    const crossingEvents = state.counts ? state.counts.events : [];
+
+    // Active alert highlights around current frame
+    const alertTracksNow = new Set();
+    const zoneSpotlight = new Set();
+    for (let i = 0; i < alerts.length; i++) {
+      const a = alerts[i];
+      if (Math.abs(a.frame_idx - fidx) <= 18) alertTracksNow.add(a.track_id);
+      if (a.rule === "restricted_zone" && fidx - a.frame_idx >= 0 && fidx - a.frame_idx <= 95) {
+        zoneSpotlight.add(a.track_id);
+      }
+    }
+    const spotlightActive = state.spotlightTrackId !== null && performance.now() < state.spotlightUntilMs;
+
+    // 1. Subtle calibrated ground-plane reference quad (kept faint so amber COUNT LINE dominates)
+    const cal = state.scene.defaults.calibration;
+    if (cal && cal.enabled && cal.points && cal.points.length === 4) {
+      const pts = cal.points.map(([x, y]) => videoToCanvas(x, y));
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < 4; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(226, 232, 240, 0.03)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.28)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
     }
 
-    var len = Math.hypot(state.line.p2[0] - state.line.p1[0], state.line.p2[1] - state.line.p1[1]);
-    if (len >= 4) {
-      recomputeLine();
-      draw();
+    // 2. Restricted-zone polygon (RED)
+    const zonePts = state.alertConfig.restricted_polygon || [];
+    if (dom.toggleZone.checked && zonePts.length >= 3) {
+      const pts = zonePts.map(([x, y]) => videoToCanvas(x, y));
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
+      ctx.fill();
+      ctx.strokeStyle = ZONE_COLOR;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      const zcx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
+      const zcy = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+      ctx.font = "700 10.5px -apple-system, sans-serif";
+      const zLbl = "RESTRICTED ZONE";
+      const zw = ctx.measureText(zLbl).width;
+      drawRoundedRect(zcx - zw / 2 - 7, zcy - 10, zw + 14, 19, 4);
+      ctx.fillStyle = "rgba(136, 19, 55, 0.88)";
+      ctx.fill();
+      ctx.fillStyle = "#ffe4e6";
+      ctx.fillText(zLbl, zcx - zw / 2, zcy + 3);
+      ctx.restore();
     }
-    evt.preventDefault();
+
+    // 3. 22-frame Trails (CYAN — clearly distinct from amber COUNT LINE and red ZONE)
+    if (dom.toggleTrails.checked) {
+      ctx.save();
+      ctx.strokeStyle = TRAIL_COLOR;
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = 2;
+      for (let i = 0; i < dets.length; i++) {
+        const trail = state.trails.get(dets[i].track_id);
+        if (!trail || trail.length < 2) continue;
+        let started = false;
+        ctx.beginPath();
+        for (let k = 0; k < trail.length; k++) {
+          const pt = trail[k];
+          if (pt.f < fidx - 22) continue;
+          if (pt.f > fidx) break;
+          const [cx, cy] = videoToCanvas(pt.x, pt.y);
+          if (!started) {
+            ctx.moveTo(cx, cy);
+            started = true;
+          } else {
+            ctx.lineTo(cx, cy);
+          }
+        }
+        if (started) ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 4. Counting Line (AMBER with visible "COUNT LINE" label & draggable endpoints A / B)
+    if (dom.toggleLine.checked) {
+      const p1 = videoToCanvas(state.countingLine.p1[0], state.countingLine.p1[1]);
+      const p2 = videoToCanvas(state.countingLine.p2[0], state.countingLine.p2[1]);
+      ctx.save();
+
+      // Subtle dark halo behind line so amber pops even over bright headlights
+      ctx.beginPath();
+      ctx.moveTo(p1[0], p1[1]);
+      ctx.lineTo(p2[0], p2[1]);
+      ctx.strokeStyle = "rgba(11, 15, 22, 0.65)";
+      ctx.lineWidth = 6.5;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(p1[0], p1[1]);
+      ctx.lineTo(p2[0], p2[1]);
+      ctx.strokeStyle = LINE_COLOR;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+
+      // Normal vector & "COUNT LINE" badge
+      const dx = p2[0] - p1[0];
+      const dy = p2[1] - p1[1];
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+
+      const lx = p1[0] + dx * 0.66 - nx * 19;
+      const ly = p1[1] + dy * 0.66 - ny * 19;
+      ctx.font = "700 11.5px -apple-system, sans-serif";
+      const clText = "COUNT LINE";
+      const clW = ctx.measureText(clText).width;
+      drawRoundedRect(lx - clW / 2 - 8, ly - 10, clW + 16, 20, 4);
+      ctx.fillStyle = "rgba(11, 15, 22, 0.94)";
+      ctx.fill();
+      ctx.strokeStyle = LINE_BRIGHT;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.fillStyle = LINE_BRIGHT;
+      ctx.fillText(clText, lx - clW / 2, ly + 4);
+
+      // Direction arrow A -> B at midpoint
+      const mx = (p1[0] + p2[0]) * 0.5;
+      const my = (p1[1] + p2[1]) * 0.5;
+      drawArrow(mx - nx * 9, my - ny * 9, mx + nx * 12, my + ny * 12, LINE_BRIGHT, 2);
+
+      // Crossing ripples
+      for (let i = 0; i < crossingEvents.length; i++) {
+        const ev = crossingEvents[i];
+        const age = fidx - ev.frame_idx;
+        if (age >= 0 && age <= 10) {
+          const [ex, ey] = videoToCanvas(ev.point[0], ev.point[1]);
+          const rad = 7 + age * 2.2;
+          ctx.beginPath();
+          ctx.arc(ex, ey, rad, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(251, 191, 36, ${(1 - age / 11).toFixed(2)})`;
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+        }
+      }
+
+      // Draggable endpoint handles A and B
+      const handles = [
+        { pos: p1, tag: "A", idx: 0 },
+        { pos: p2, tag: "B", idx: 1 },
+      ];
+      for (const h of handles) {
+        const hot = state.hoverIndex === h.idx || state.dragIndex === h.idx;
+        const r = hot ? 10 : 8;
+        ctx.beginPath();
+        ctx.arc(h.pos[0], h.pos[1], r, 0, Math.PI * 2);
+        ctx.fillStyle = hot ? "#fde68a" : LINE_BRIGHT;
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = "#0b0f16";
+        ctx.stroke();
+
+        ctx.font = "700 10px ui-monospace, monospace";
+        ctx.fillStyle = "#0b0f16";
+        const tw = ctx.measureText(h.tag).width;
+        ctx.fillText(h.tag, h.pos[0] - tw / 2, h.pos[1] + 3.5);
+      }
+      ctx.restore();
+    }
+
+    // 5. Vehicle Boxes & Track ID Labels
+    const showBoxes = dom.toggleBoxes.checked;
+    const showIds = dom.toggleIds.checked;
+
+    if (showBoxes || showIds) {
+      for (let i = 0; i < dets.length; i++) {
+        const det = dets[i];
+        const [vx1, vy1, vx2, vy2] = det.bbox;
+        const [cx1, cy1] = videoToCanvas(vx1, vy1);
+        const [cx2, cy2] = videoToCanvas(vx2, vy2);
+
+        const isSpotlight =
+          (spotlightActive && state.spotlightTrackId === det.track_id) ||
+          state.inspectedTrackId === det.track_id;
+        const isZoneHit = zoneSpotlight.has(det.track_id);
+        const hasAlert = alertTracksNow.has(det.track_id);
+        const baseColor = CLASS_COLORS[det.class_name] || TRAIL_COLOR;
+        const boxColor = isSpotlight || isZoneHit ? "#fde047" : hasAlert ? "#ef4444" : baseColor;
+
+        ctx.save();
+        if (showBoxes) {
+          ctx.strokeStyle = boxColor;
+          ctx.lineWidth = isSpotlight || isZoneHit ? 3 : 2;
+          ctx.strokeRect(cx1, cy1, cx2 - cx1, cy2 - cy1);
+
+          if (isSpotlight || isZoneHit) {
+            ctx.fillStyle = "rgba(253, 224, 71, 0.14)";
+            ctx.fillRect(cx1, cy1, cx2 - cx1, cy2 - cy1);
+          }
+
+          const [ccx, ccy] = videoToCanvas(det.centroid[0], det.centroid[1]);
+          ctx.beginPath();
+          ctx.arc(ccx, ccy, 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = boxColor;
+          ctx.fill();
+        }
+
+        if (showIds) {
+          const spd = curSpeeds ? curSpeeds.get(det.track_id) : undefined;
+          let label = `#${det.track_id} ${det.class_name}`;
+          if (typeof spd === "number") {
+            label += ` · ~${Math.round(spd)} km/h est.`;
+          }
+          ctx.font = "600 10.5px ui-monospace, monospace";
+          const tw = ctx.measureText(label).width;
+          const lh = 16;
+          const lx = Math.max(rect.ox + 2, cx1);
+          const ly = Math.max(rect.oy + lh, cy1);
+
+          ctx.fillStyle = isSpotlight || isZoneHit
+            ? "rgba(161, 98, 7, 0.94)"
+            : hasAlert
+            ? "rgba(153, 27, 27, 0.90)"
+            : "rgba(11, 15, 22, 0.84)";
+          ctx.fillRect(lx, ly - lh, tw + 8, lh);
+          ctx.fillStyle = "#f8fafc";
+          ctx.fillText(label, lx + 4, ly - 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    // 6. Top-left HUD chips mirroring demo/roadvision_demo.mp4
+    const fps = state.scene.video.fps || 25;
+    const dur = state.scene.video.duration_s || 0;
+    const ts = fidx / fps;
+    const chips = [
+      `Frame ${String(fidx + 1).padStart(3, "0")} / ${state.scene.frames.length} (${formatTime(ts)} / ${formatTime(dur)})`,
+      `${dets.length} tracked`,
+      "Speed: Estimated (7.3m × 144m)",
+    ];
+    ctx.save();
+    ctx.font = "600 11px ui-monospace, monospace";
+    let hx = rect.ox + 10;
+    const hy = rect.oy + 10;
+    for (const chip of chips) {
+      const tw = ctx.measureText(chip).width;
+      if (hx + tw + 16 > rect.ox + rect.rw - 6) break;
+      drawRoundedRect(hx, hy, tw + 14, 21, 5);
+      ctx.fillStyle = "rgba(11, 15, 22, 0.80)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.18)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText(chip, hx + 7, hy + 14);
+      hx += tw + 20;
+    }
+    ctx.restore();
   }
 
-  function onPointerUp() {
-    if (!state.drag) return;
-    state.drag = null;
-    dom.canvas.style.cursor = "default";
-    recomputeLine();
-    draw();
+  // ---- Pointer Dragging (Counting Line Endpoints A & B + Track Click Inspection) ----
+  function getCanvasPos(ev) {
+    const r = dom.canvas.getBoundingClientRect();
+    return [ev.clientX - r.left, ev.clientY - r.top];
   }
 
-  // ---------- wiring ----------
-  function cacheDom() {
-    dom.video = $("video-player");
-    dom.canvas = $("overlay-canvas");
-    dom.stage = $("video-stage");
-    dom.hudFrameInfo = $("hud-frame-info");
-    dom.hudActive = $("hud-active-objects");
-    dom.timeReadout = $("time-readout");
-    dom.scrubber = $("video-scrubber");
-    dom.timelineMarkers = $("alert-timeline-markers");
-    dom.btnPlay = $("btn-play-pause");
-    dom.btnFirst = $("btn-frame-first");
-    dom.btnBack = $("btn-step-back");
-    dom.btnFwd = $("btn-step-fwd");
-    dom.selectRate = $("select-rate");
-    dom.kpiAB = $("kpi-ab-live");
-    dom.kpiABTotal = $("kpi-ab-total");
-    dom.kpiBA = $("kpi-ba-live");
-    dom.kpiBATotal = $("kpi-ba-total");
-    dom.kpiTotal = $("kpi-total-live");
-    dom.kpiTotalClip = $("kpi-total-clip");
-    dom.countsTableBody = $("counts-table-body");
-    dom.speedActiveMedian = $("speed-active-median");
-    dom.speedClipSummary = $("speed-clip-summary");
-    dom.calStatus = $("cal-status-badge");
-    dom.calReason = $("cal-reason-text");
-    dom.alertList = $("alert-list");
-    dom.alertsTotalBadge = $("alerts-total-badge");
-    dom.fcountAll = $("fcount-all");
-    dom.fcountSpeed = $("fcount-speed_limit");
-    dom.fcountExcessive = $("fcount-excessive_speed");
-    dom.fcountWrong = $("fcount-wrong_way");
-    dom.fcountZone = $("fcount-restricted_zone");
-    dom.availSpeedLimit = $("avail-speed-limit");
-    dom.availExcessive = $("avail-excessive-speed");
-    dom.availWrongWay = $("avail-wrong-way");
-    dom.availZone = $("avail-restricted-zone");
-    dom.inputSpeedLimit = $("input-speed-limit");
-    dom.inputExcessive = $("input-excessive-speed");
-    dom.ruleSpeedLimit = $("rule-speed-limit");
-    dom.ruleExcessive = $("rule-excessive-speed");
-    dom.ruleWrongWay = $("rule-wrong-way");
-    dom.ruleZone = $("rule-restricted-zone");
-    dom.toggleBoxes = $("toggle-boxes");
-    dom.toggleTrails = $("toggle-trails");
-    dom.toggleLine = $("toggle-line");
-    dom.toggleCal = $("toggle-cal");
-    dom.toggleZone = $("toggle-zone");
-    dom.btnReset = $("btn-reset-defaults");
-    dom.pillCompute = $("pill-compute");
-    dom.detExecution = $("text-det-execution");
-    dom.errorBanner = $("error-banner");
-    dom.errorText = $("error-banner-text");
-    dom.btnDismissError = $("btn-dismiss-error");
-    dom.filterBar = document.querySelector(".filter-bar");
+  function hitTestLineHandle(cx, cy) {
+    if (!dom.toggleLine.checked) return null;
+    const HIT_R = 18;
+    const p1 = videoToCanvas(state.countingLine.p1[0], state.countingLine.p1[1]);
+    const p2 = videoToCanvas(state.countingLine.p2[0], state.countingLine.p2[1]);
+    const d1 = Math.hypot(cx - p1[0], cy - p1[1]);
+    const d2 = Math.hypot(cx - p2[0], cy - p2[1]);
+    if (d1 <= HIT_R && d1 <= d2) return 0;
+    if (d2 <= HIT_R) return 1;
+    return null;
   }
 
-  function readThresholdInputs() {
-    var limit = parseFloat(dom.inputSpeedLimit.value);
-    var excessive = parseFloat(dom.inputExcessive.value);
-    if (!isFinite(limit) || limit <= 0) limit = 55;
-    if (!isFinite(excessive) || excessive <= 0) excessive = 70;
-    if (excessive < limit) excessive = limit;
-    return {
-      speed_limit_kmh: limit,
-      excessive_speed_kmh: excessive,
-      restricted_polygon: DATA.defaults.alerts.restricted_polygon,
-      enable_speed_limit: dom.ruleSpeedLimit.checked,
-      enable_excessive_speed: dom.ruleExcessive.checked,
-      enable_wrong_way: dom.ruleWrongWay.checked,
-      enable_restricted_zone: dom.ruleZone.checked,
-    };
+  function hitTestTrackBox(cx, cy, fidx) {
+    if (!state.scene) return null;
+    const frame = state.scene.frames[fidx];
+    if (!frame) return null;
+    const [vx, vy] = canvasToVideo(cx, cy);
+    // Prefer smallest enclosing box when boxes overlap
+    let bestId = null;
+    let bestArea = Infinity;
+    for (const det of frame.detections) {
+      const [x1, y1, x2, y2] = det.bbox;
+      if (vx >= x1 && vx <= x2 && vy >= y1 && vy <= y2) {
+        const area = (x2 - x1) * (y2 - y1);
+        if (area < bestArea) {
+          bestArea = area;
+          bestId = det.track_id;
+        }
+      }
+    }
+    return bestId;
   }
 
-  function wire() {
-    dom.btnPlay.addEventListener("click", function () {
+  dom.canvas.addEventListener("pointerdown", (ev) => {
+    const [cx, cy] = getCanvasPos(ev);
+    const hit = hitTestLineHandle(cx, cy);
+    if (hit !== null) {
+      state.dragIndex = hit;
+      dom.canvas.classList.add("dragging");
+      dom.canvas.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+      return;
+    }
+
+    // Otherwise, clicking a vehicle inspects its exact median & max estimated speed
+    const tid = hitTestTrackBox(cx, cy, currentFrameIdx());
+    if (tid !== null) {
+      state.inspectedTrackId = tid;
+      renderSpeedUI(currentFrameIdx());
+      state.dirtyOverlay = true;
+    }
+  });
+
+  dom.canvas.addEventListener("pointermove", (ev) => {
+    const [cx, cy] = getCanvasPos(ev);
+    if (state.dragIndex !== null) {
+      const vpt = canvasToVideo(cx, cy);
+      if (state.dragIndex === 0) state.countingLine.p1 = vpt;
+      else state.countingLine.p2 = vpt;
+      recomputeCounts();
+      return;
+    }
+
+    const hit = hitTestLineHandle(cx, cy);
+    if (hit !== state.hoverIndex) {
+      state.hoverIndex = hit;
+      dom.canvas.classList.toggle("hover-handle", hit !== null);
+      state.dirtyOverlay = true;
+    }
+  });
+
+  function endDrag(ev) {
+    if (state.dragIndex !== null) {
+      state.dragIndex = null;
+      dom.canvas.classList.remove("dragging");
+      try {
+        dom.canvas.releasePointerCapture(ev.pointerId);
+      } catch (_) {}
+      recomputeCounts();
+    }
+  }
+
+  dom.canvas.addEventListener("pointerup", endDrag);
+  dom.canvas.addEventListener("pointercancel", endDrag);
+
+  // ---- Transport & Controls ----
+  function updatePlayButton() {
+    dom.btnPlayPause.textContent = dom.video.paused ? "Play" : "Pause";
+  }
+
+  function seekToFrame(fidx) {
+    if (!state.scene) return;
+    const clamped = clamp(fidx, 0, state.scene.frames.length - 1);
+    const fps = state.scene.video.fps || 25;
+    dom.video.currentTime = clamped / fps;
+    state.lastRenderedFrame = -1;
+    state.dirtyOverlay = true;
+    renderCanvas(clamped);
+    renderCountsUI(clamped);
+    renderSpeedUI(clamped);
+    renderAlertsUI(clamped);
+  }
+
+  dom.btnPlayPause.addEventListener("click", () => {
+    if (dom.video.paused) dom.video.play();
+    else dom.video.pause();
+    updatePlayButton();
+  });
+
+  dom.video.addEventListener("play", updatePlayButton);
+  dom.video.addEventListener("pause", updatePlayButton);
+  dom.video.addEventListener("seeked", () => {
+    const fidx = currentFrameIdx();
+    state.lastRenderedFrame = fidx;
+    state.dirtyOverlay = false;
+    renderCanvas(fidx);
+    renderCountsUI(fidx);
+    renderSpeedUI(fidx);
+    renderAlertsUI(fidx);
+  });
+
+  dom.btnStepBack.addEventListener("click", () => {
+    dom.video.pause();
+    seekToFrame(currentFrameIdx() - 1);
+  });
+
+  dom.btnStepFwd.addEventListener("click", () => {
+    dom.video.pause();
+    seekToFrame(currentFrameIdx() + 1);
+  });
+
+  dom.selectRate.addEventListener("change", () => {
+    dom.video.playbackRate = parseFloat(dom.selectRate.value) || 1.0;
+  });
+
+  dom.scrubber.addEventListener("input", () => {
+    dom.video.currentTime = parseFloat(dom.scrubber.value) || 0;
+    const fidx = currentFrameIdx();
+    state.dirtyOverlay = true;
+    renderCountsUI(fidx);
+    renderSpeedUI(fidx);
+    renderAlertsUI(fidx);
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (ev) => {
+    if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+    if (ev.code === "Space") {
+      ev.preventDefault();
       if (dom.video.paused) dom.video.play();
       else dom.video.pause();
-    });
-    dom.video.addEventListener("play", function () { dom.btnPlay.textContent = "Pause"; });
-    dom.video.addEventListener("pause", function () { dom.btnPlay.textContent = "Play"; });
-
-    dom.btnFirst.addEventListener("click", function () {
+      updatePlayButton();
+    } else if (ev.code === "ArrowLeft") {
+      ev.preventDefault();
       dom.video.pause();
-      dom.video.currentTime = 0;
-      setFrame(0);
-    });
-    dom.btnBack.addEventListener("click", function () {
+      seekToFrame(currentFrameIdx() - 1);
+    } else if (ev.code === "ArrowRight") {
+      ev.preventDefault();
       dom.video.pause();
-      var f = clamp(state.frame - 1, 0, FRAME_COUNT - 1);
-      dom.video.currentTime = f / FPS;
-      setFrame(f);
-    });
-    dom.btnFwd.addEventListener("click", function () {
-      dom.video.pause();
-      var f = clamp(state.frame + 1, 0, FRAME_COUNT - 1);
-      dom.video.currentTime = f / FPS;
-      setFrame(f);
-    });
-    dom.selectRate.addEventListener("change", function () {
-      dom.video.playbackRate = parseFloat(dom.selectRate.value) || 1;
-    });
-    dom.scrubber.addEventListener("input", function () {
-      var pct = parseFloat(dom.scrubber.value) / 100;
-      var t = pct * DURATION;
-      dom.video.currentTime = t;
-      setFrame(Math.round(t * FPS));
-    });
+      seekToFrame(currentFrameIdx() + 1);
+    }
+  });
 
-    dom.video.addEventListener("seeked", function () { setFrame(currentFrameFromVideo()); });
-    dom.video.addEventListener("loadedmetadata", function () {
-      DURATION = dom.video.duration || DURATION;
-      resizeCanvas();
+  for (const el of [dom.toggleBoxes, dom.toggleIds, dom.toggleTrails, dom.toggleLine, dom.toggleZone]) {
+    el.addEventListener("change", () => {
+      state.dirtyOverlay = true;
     });
+  }
 
-    dom.canvas.addEventListener("pointerdown", onPointerDown);
-    dom.canvas.addEventListener("pointermove", onPointerMove);
-    dom.canvas.addEventListener("pointerup", onPointerUp);
-    dom.canvas.addEventListener("pointercancel", onPointerUp);
+  dom.btnResetLine.addEventListener("click", () => {
+    state.countingLine = {
+      p1: [...state.defaultLine.p1],
+      p2: [...state.defaultLine.p2],
+    };
+    recomputeCounts();
+  });
 
-    [dom.toggleBoxes, dom.toggleTrails, dom.toggleLine, dom.toggleCal, dom.toggleZone].forEach(function (el) {
-      el.addEventListener("change", draw);
-    });
+  // Alert rule threshold & duration inputs (live recompute)
+  function applyAlertInputs() {
+    const sl = parseFloat(dom.inputSpeedLimit.value);
+    const ex = parseFloat(dom.inputExcessiveSpeed.value);
+    const durSec = parseFloat(dom.inputMinDuration.value);
+    const fps = state.scene ? state.scene.video.fps : 25;
 
-    dom.inputSpeedLimit.addEventListener("input", function () {
-      state.thresholds = readThresholdInputs();
-      recomputeAlerts();
-      draw();
+    if (sl > 0) state.alertConfig.speed_limit_kmh = sl;
+    if (ex > 0) state.alertConfig.excessive_speed_kmh = Math.max(ex, state.alertConfig.speed_limit_kmh);
+    if (durSec > 0) {
+      state.alertConfig.min_speed_frames = Math.max(1, Math.round(durSec * fps));
+    }
+    recomputeAlerts();
+  }
+
+  for (const input of [dom.inputSpeedLimit, dom.inputExcessiveSpeed, dom.inputMinDuration]) {
+    input.addEventListener("input", applyAlertInputs);
+    input.addEventListener("change", applyAlertInputs);
+  }
+
+  dom.btnResetAlerts.addEventListener("click", () => {
+    if (!state.scene) return;
+    const defA = state.scene.defaults.alerts;
+    const fps = state.scene.video.fps || 25;
+    state.alertConfig.speed_limit_kmh = defA.speed_limit_kmh;
+    state.alertConfig.excessive_speed_kmh = defA.excessive_speed_kmh;
+    state.alertConfig.min_speed_frames = defA.min_speed_frames;
+    dom.inputSpeedLimit.value = String(defA.speed_limit_kmh);
+    dom.inputExcessiveSpeed.value = String(defA.excessive_speed_kmh);
+    dom.inputMinDuration.value = (defA.min_speed_frames / fps).toFixed(2);
+    recomputeAlerts();
+  });
+
+  dom.rulePills.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.alertFilter = btn.dataset.filter;
+      dom.rulePills.forEach((b) => b.classList.toggle("active", b === btn));
+      renderAlertsUI(currentFrameIdx());
     });
-    dom.inputExcessive.addEventListener("input", function () {
-      state.thresholds = readThresholdInputs();
-      recomputeAlerts();
-      draw();
-    });
-    [dom.ruleSpeedLimit, dom.ruleExcessive, dom.ruleWrongWay, dom.ruleZone].forEach(function (el) {
-      el.addEventListener("change", function () {
-        state.thresholds = readThresholdInputs();
-        recomputeAlerts();
-        draw();
+  });
+
+  dom.alertList.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".alert-item");
+    if (!btn) return;
+    const fidx = parseInt(btn.dataset.frame, 10);
+    const tid = parseInt(btn.dataset.track, 10);
+    state.selectedAlertId = btn.dataset.alertId;
+    state.inspectedTrackId = tid;
+    state.spotlightTrackId = tid;
+    state.spotlightUntilMs = performance.now() + 4500;
+    dom.video.pause();
+    updatePlayButton();
+    seekToFrame(fidx);
+  });
+
+  // Auto-collapse lower sidebar panels on small mobile viewports for compact first paint
+  function applyMobilePanelDefaults() {
+    if (window.innerWidth <= 640) {
+      const panels = document.querySelectorAll(".sidebar details.panel-collapsible");
+      panels.forEach((p, idx) => {
+        if (idx > 0) p.removeAttribute("open");
       });
-    });
+    }
+  }
 
-    dom.btnReset.addEventListener("click", function () {
-      state.line = {
-        p1: DATA.defaults.counting_line.p1.slice(),
-        p2: DATA.defaults.counting_line.p2.slice(),
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      state.dirtyOverlay = true;
+    }).observe(dom.stage);
+  }
+  window.addEventListener("resize", () => {
+    state.dirtyOverlay = true;
+  });
+
+  // ---- Main requestAnimationFrame Loop (never blocks UI) ----
+  function tick() {
+    if (state.scene) {
+      const dur = dom.video.duration || state.scene.video.duration_s || 0;
+      const cur = dom.video.currentTime || 0;
+      if (dur > 0) {
+        dom.scrubber.max = dur.toFixed(3);
+        dom.scrubber.value = cur.toFixed(3);
+      }
+      dom.timeReadout.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+
+      const fidx = currentFrameIdx();
+      const spotlightRunning = performance.now() < state.spotlightUntilMs;
+      if (fidx !== state.lastRenderedFrame || state.dirtyOverlay || !dom.video.paused || spotlightRunning) {
+        const frameChanged = fidx !== state.lastRenderedFrame;
+        state.lastRenderedFrame = fidx;
+        state.dirtyOverlay = false;
+        renderCanvas(fidx);
+        if (frameChanged) {
+          renderCountsUI(fidx);
+          renderSpeedUI(fidx);
+          renderAlertsUI(fidx);
+        }
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // ---- Bootstrap from local precomputed bundle ----
+  async function init() {
+    applyMobilePanelDefaults();
+    try {
+      const resp = await fetch("./data/scene_data.json");
+      if (!resp.ok) throw new Error(`Failed to load ./data/scene_data.json (HTTP ${resp.status})`);
+      const bundle = await resp.json();
+      const scene = Analytics.unpackSceneData(bundle);
+      state.scene = scene;
+
+      // Build 22-frame trail index once
+      for (const frame of scene.frames) {
+        for (const det of frame.detections) {
+          let arr = state.trails.get(det.track_id);
+          if (!arr) {
+            arr = [];
+            state.trails.set(det.track_id, arr);
+          }
+          arr.push({ f: frame.frame_idx, x: det.centroid[0], y: det.centroid[1] });
+        }
+      }
+
+      state.clipSpeedSummary = Analytics.computeClipSpeedSummary(scene.kinematics);
+
+      // Initialize line and alert config from Python defaults
+      const defLine = scene.defaults.counting_line;
+      state.defaultLine = { p1: [...defLine.p1], p2: [...defLine.p2] };
+      state.countingLine = { p1: [...defLine.p1], p2: [...defLine.p2] };
+
+      const defAlerts = scene.defaults.alerts;
+      const fps = scene.video.fps || 25;
+      state.alertConfig = {
+        speed_limit_kmh: defAlerts.speed_limit_kmh,
+        excessive_speed_kmh: defAlerts.excessive_speed_kmh,
+        min_speed_frames: defAlerts.min_speed_frames,
+        min_zone_frames: defAlerts.min_zone_frames,
+        wrong_way_alignment_threshold: defAlerts.wrong_way_alignment_threshold,
+        restricted_polygon: defAlerts.restricted_polygon.map((p) => [...p]),
+        enable_speed_limit: defAlerts.enable_speed_limit,
+        enable_excessive_speed: defAlerts.enable_excessive_speed,
+        enable_wrong_way: defAlerts.enable_wrong_way,
+        enable_restricted_zone: defAlerts.enable_restricted_zone,
       };
-      dom.inputSpeedLimit.value = String(DATA.defaults.alerts.speed_limit_kmh);
-      dom.inputExcessive.value = String(DATA.defaults.alerts.excessive_speed_kmh);
-      state.thresholds = readThresholdInputs();
-      recomputeLine();
+
+      dom.inputSpeedLimit.value = String(defAlerts.speed_limit_kmh);
+      dom.inputExcessiveSpeed.value = String(defAlerts.excessive_speed_kmh);
+      dom.inputMinDuration.value = (defAlerts.min_speed_frames / fps).toFixed(2);
+
+      dom.pillTracks.textContent = `${scene.pipeline.model} · ${scene.pipeline.unique_tracks} tracks`;
+      dom.stage.style.aspectRatio = `${scene.video.width} / ${scene.video.height}`;
+
+      // Fetch the 3.1 MB local MP4 into a Blob URL so frame-accurate seeking works
+      // instantaneously even on simple static servers (like python3 -m http.server)
+      // that do not implement HTTP Range requests.
+      try {
+        const vResp = await fetch("./data/sample_traffic.mp4");
+        if (vResp.ok) {
+          const vBlob = await vResp.blob();
+          dom.video.src = URL.createObjectURL(vBlob);
+        } else {
+          dom.video.src = "./data/sample_traffic.mp4";
+        }
+      } catch (_) {
+        dom.video.src = "./data/sample_traffic.mp4";
+      }
+      dom.video.load();
+
+      recomputeCounts();
       recomputeAlerts();
-      draw();
-    });
+      renderSpeedUI(0);
+      renderCanvas(0);
 
-    dom.filterBar.addEventListener("click", function (evt) {
-      var btn = evt.target.closest(".filter-pill");
-      if (!btn) return;
-      state.filter = btn.getAttribute("data-filter");
-      Array.prototype.forEach.call(dom.filterBar.querySelectorAll(".filter-pill"), function (el) {
-        el.classList.toggle("active", el === btn);
+      // Expose read-only state hook for automated browser verification
+      window.__roadVisionState = () => ({
+        totals: state.counts ? state.counts.totals : null,
+        alertsSummary: state.alertsResult ? state.alertsResult.summary : null,
+        line: state.countingLine,
+        track104: state.scene.kinematics.get(104),
       });
-      renderAlerts(state.frame);
-    });
 
-    dom.alertList.addEventListener("click", function (evt) {
-      var item = evt.target.closest(".alert-item");
-      if (!item) return;
-      var frame = parseInt(item.getAttribute("data-frame"), 10);
-      state.selectedAlertId = item.getAttribute("data-alert-id");
-      dom.video.pause();
-      dom.video.currentTime = frame / FPS;
-      setFrame(frame);
-    });
-
-    dom.btnDismissError.addEventListener("click", function () { dom.errorBanner.hidden = true; });
-
-    window.addEventListener("resize", resizeCanvas);
-    if (window.ResizeObserver) new ResizeObserver(resizeCanvas).observe(dom.stage);
-
-    document.addEventListener("keydown", function (evt) {
-      if (evt.target && /INPUT|SELECT|TEXTAREA/.test(evt.target.tagName)) return;
-      if (evt.code === "Space") { evt.preventDefault(); dom.btnPlay.click(); }
-      else if (evt.code === "ArrowRight") { evt.preventDefault(); dom.btnFwd.click(); }
-      else if (evt.code === "ArrowLeft") { evt.preventDefault(); dom.btnBack.click(); }
-    });
+      requestAnimationFrame(tick);
+    } catch (err) {
+      showError(
+        `Unable to load precomputed scene data: ${err.message}. Serve docs/ over HTTP (e.g. python3 -m http.server 8080 -d docs).`
+      );
+    }
   }
 
-  function start() {
-    cacheDom();
-    ctx = dom.canvas.getContext("2d");
-    wire();
+  dom.video.addEventListener("loadeddata", () => {
+    state.dirtyOverlay = true;
+    renderCanvas(currentFrameIdx());
+  });
 
-    fetch("data/demo.json")
-      .then(function (r) {
-        if (!r.ok) throw new Error("Could not load demo.json (" + r.status + ")");
-        return r.json();
-      })
-      .then(function (payload) {
-        buildStructures(payload);
-        state.line = {
-          p1: payload.defaults.counting_line.p1.slice(),
-          p2: payload.defaults.counting_line.p2.slice(),
-        };
-        state.thresholds = {
-          speed_limit_kmh: payload.defaults.alerts.speed_limit_kmh,
-          excessive_speed_kmh: payload.defaults.alerts.excessive_speed_kmh,
-          restricted_polygon: payload.defaults.alerts.restricted_polygon,
-          enable_speed_limit: true,
-          enable_excessive_speed: true,
-          enable_wrong_way: true,
-          enable_restricted_zone: true,
-        };
-        dom.inputSpeedLimit.value = String(state.thresholds.speed_limit_kmh);
-        dom.inputExcessive.value = String(state.thresholds.excessive_speed_kmh);
-        dom.detExecution.textContent =
-          "Loaded from the committed YOLOv8n + ByteTrack cache: " + payload.video.frame_count + " frames, " +
-          payload.tracks.length + " unique tracks, " + (payload.pipeline && payload.pipeline.unique_tracks ? "" : "") +
-          "tracked offline once and replayed here frame by frame.";
-
-        dom.video.src = "media/sample_traffic.mp4";
-        recomputeLine();
-        recomputeAlerts();
-        setFrame(0);
-        tick();
-      })
-      .catch(function (err) {
-        showError("Failed to load the demo data: " + err.message);
-      });
-  }
-
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
-  else start();
+  init();
 })();

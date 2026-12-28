@@ -14,13 +14,28 @@ pinned: false
 
 A production-quality, offline-first fixed-camera traffic analytics web application built with **YOLOv8 (`ultralytics`)**, **ByteTrack**, **OpenCV**, **FastAPI**, and a plain **HTML/CSS/JS** interactive frontend (no build step, no external CDN calls at runtime).
 
+## Client-Side Interactive App (Zero Backend / GitHub Pages Ready)
+
+[`docs/`](docs/) contains a standalone, zero-dependency HTML5 + Canvas viewer that mirrors the exported demo video and runs 100% client-side from precomputed Python outputs ([`docs/data/scene_data.json`](docs/data/scene_data.json), 371 KB) — no Python server, no PyTorch, no CDNs, and no external network calls at runtime.
+
+- **One-command local run** (no ML packages needed):
+  ```bash
+  python3 -m http.server 8080 -d docs
+  ```
+  Then open **http://127.0.0.1:8080** — drag either amber `COUNT LINE` endpoint to recount live, edit speed limits and minimum alert duration, toggle boxes/IDs/trails/line/zone, or click any vehicle/alert to inspect.
+- **GitHub Pages**: In repository **Settings → Pages**, set **Source** to **Deploy from a branch** → **`main`** → **`/docs`**.
+- **Regenerate static JSON from Python source of truth**:
+  ```bash
+  python export_web_bundle.py
+  ```
+
 ## Demo Video (No Setup Required)
 
 Watch or share the pre-rendered annotated H.264 MP4 directly from the repo without installing Python or PyTorch:
 
 - **[`demo/roadvision_demo.mp4`](demo/roadvision_demo.mp4)** — 16-second 1620×720 HD export rendered directly from the real YOLOv8n + ByteTrack detections, showing bounding boxes, persistent track IDs, motion trails, live directional line counts, calibrated speed estimates, and live safety alerts.
 
-To regenerate or export a custom annotated MP4 from CLI (or click **Export MP4** in the web UI):
+To regenerate or export a custom annotated MP4 from CLI (or click **Export MP4** in the full FastAPI web UI):
 
 ```bash
 python export_demo.py --output demo/roadvision_demo.mp4
@@ -131,7 +146,9 @@ python -m pytest -v
 ├── calibration.py             # 4-point ground-plane homography & corridor speed estimator
 ├── alerts.py                  # Configurable 4-rule safety alerts engine
 ├── export_demo.py             # Annotated MP4 video exporter (CLI + /api/export)
+├── export_web_bundle.py       # Exports compact docs/data/scene_data.json from Python source of truth
 ├── download_model.py          # Manual setup-only model weight downloader
+├── Dockerfile                 # CPU-only container for Hugging Face Spaces (port 7860)
 ├── configs/
 │   └── bytetrack.yaml         # Local tuned ByteTrack tracker parameters
 ├── data/
@@ -139,14 +156,23 @@ python -m pytest -v
 │   └── tracks_cache.json      # Real YOLOv8n + ByteTrack detections for sample clip
 ├── demo/
 │   └── roadvision_demo.mp4    # Pre-rendered annotated HD MP4 ready to view/share
+├── docs/                      # Standalone client-side app (GitHub Pages ready, zero deps)
+│   ├── index.html
+│   ├── styles.css
+│   ├── analytics.js           # Exact JS port of counting.py & alerts.py (tested vs Python)
+│   ├── app.js                 # requestAnimationFrame canvas viewer & live interactions
+│   └── data/
+│       ├── scene_data.json    # Compact precomputed detections + Python kinematics (371 KB)
+│       └── sample_traffic.mp4
 ├── models/
 │   └── yolov8n.pt             # Local YOLOv8n weights
 ├── static/
-│   ├── index.html             # Single-page application UI
-│   ├── styles.css             # Offline dark workstation stylesheet
-│   └── app.js                 # Interactive canvas overlay & live analytics client
+│   ├── index.html             # FastAPI full-stack web UI
+│   ├── styles.css
+│   └── app.js
 ├── tests/
-│   └── test_pipeline.py       # Unit & API integration tests
+│   ├── test_pipeline.py       # Unit, physics & FastAPI integration tests
+│   └── test_web_parity.py     # Automated Node.js vs Python parity tests for docs/analytics.js
 └── requirements.txt
 ```
 
